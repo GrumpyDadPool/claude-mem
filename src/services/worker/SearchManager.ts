@@ -86,7 +86,12 @@ export class SearchManager {
     private searchRecencyWindowMs: number = SEARCH_CONSTANTS.RECENCY_WINDOW_MS,
     private contextReader: ContextReadWorkerClient | null = null,
     private deepReader: DeepSearchExecutor | null = null,
-    maxDistance: number = Infinity
+    maxDistance: number = Infinity,
+    /**
+     * Hybrid fusion, on by default (CLAUDE_MEM_SEARCH_HYBRID_FUSION). Off,
+     * relevance-ordered search ranks each category by meaning alone (#7538).
+     */
+    hybridFusion: boolean = true
   ) {
     this.orchestrator = new SearchOrchestrator(
       sessionSearch,
@@ -94,7 +99,8 @@ export class SearchManager {
       vectorSearch,
       searchRecencyWindowMs,
       maxDistance,
-      contextReader
+      contextReader,
+      hybridFusion
     );
   }
 
@@ -817,7 +823,7 @@ export class SearchManager {
       return {
         content: [{
           type: 'text' as const,
-          text: failureNotice || `No results found matching "${query}"`
+          text: failureNotice || `No results found matching "${query || ''}"`
         }],
         ...(keywordFailed && { isError: true }),
         ...(keywordFallback && { keywordFallback }),
@@ -838,7 +844,7 @@ export class SearchManager {
     const sessionCount = pagesMergedIndex ? limitedResults.filter(row => row.type === 'session').length : sessions.length;
     const promptCount = resultCount - observationCount - sessionCount;
     if (keywordFailed) lines.push(failureNotice);
-    lines.push(`Found ${resultCount} result(s) matching "${query}" (${observationCount} obs, ${sessionCount} sessions, ${promptCount} prompts)`);
+    lines.push(`Found ${resultCount} result(s) matching "${query || ''}" (${observationCount} obs, ${sessionCount} sessions, ${promptCount} prompts)`);
     lines.push('');
 
     for (const [day, dayResults] of resultsByDate) {
@@ -1126,7 +1132,7 @@ export class SearchManager {
         ...(keywordFallback && { keywordFallback }),
         content: [{
           type: 'text' as const,
-          text: `${keywordFallback ? KEYWORD_FALLBACK_NOTICE + '\n' : ''}No observations found matching "${query}"`
+          text: `${keywordFallback ? KEYWORD_FALLBACK_NOTICE + '\n' : ''}No observations found matching "${query || ''}"`
         }]
       };
     }
@@ -1138,7 +1144,7 @@ export class SearchManager {
 
     const lines: string[] = [];
     if (keywordFallback) lines.push(KEYWORD_FALLBACK_NOTICE);
-    lines.push(`Found ${results.length} observation(s) matching "${query}"`);
+    lines.push(`Found ${results.length} observation(s) matching "${query || ''}"`);
     lines.push('');
 
     for (const [day, dayResults] of resultsByDate) {

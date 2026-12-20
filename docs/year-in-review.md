@@ -1,6 +1,6 @@
 # Your Claude-Mem 2026 Year in Review
 
-Open your recap on the computer where Claude-Mem saved your work. All your supported tools on that computer can contribute to the same recap. You can watch, replay and share for free.
+Open your recap on the computer where Claude-Mem saved your work. All your supported tools on that computer can contribute to the same recap. You can watch and share for free. Reopen the file to watch again.
 
 | Where you work | How to open the recap |
 | --- | --- |
@@ -14,22 +14,125 @@ The terminal command works without a running worker. Use `--no-open` to print th
 
 ## What you’ll see
 
-The recap plays automatically. With reduced motion enabled, you go straight to the cards. Use **Share** for a PNG. Based on your browser, it opens a share sheet, copies the image or saves it. You choose where to post it.
+The recap plays automatically. With reduced motion enabled, you go straight to the cards. Choose **Share My Card** to pick a design and size. You can share, copy or save the PNG depending on your browser. You choose where to post it.
 
 [Watch @thedotmack’s public film](https://claude-mem.ai/2026/thedotmack) to see how a published recap works. Choose **Share** to copy the film link. Running the local command creates your recap on this computer. It does not reserve a username or upload a page.
 
-In **More cards**, each card has a suggested caption. **Copy caption and link** copies the visible text and the public [Wrapped page](https://cmem.ai/2026). Sharing a PNG never attaches a caption or a link to the local report.
+In **Share My Card**, each card has a suggested caption. **Copy caption and link** copies the visible text and the public [Wrapped page](https://cmem.ai/2026). Sharing a PNG never attaches a caption or a link to the local report.
 
-The recap can show which tools you used most. It counts distinct eligible sessions by their recorded source. A session with ten memories still counts once, regardless of duration. Legacy sessions can carry a default label. Unrecognized sources are left out of the tool breakdown, and a tie has no single winner. Open **What counted** to see details.
+The recap can show which tools you used most. It counts distinct eligible sessions by their recorded source. A session with ten memories still counts once, regardless of duration. Legacy sessions can carry a default label. Unrecognized sources are left out of the tool breakdown, and a tie has no single winner.
 
 The recap uses eligible local records from calendar year 2026. Remote copies, imports and explicit recap commands are excluded. A new installation with no qualifying history explains how to get started. By default the report omits saved titles. Only use `--with-titles` if you want them included in the HTML file. The PNG cards omit titles.
 
 ## Cloud Sync is optional
 
-Your tools can already share one local history. Cloud Sync brings new memories across computers. After the cards, you can explore a trial, connect an existing account or check sync status. Opening the recap does not start a trial. The website checks your signed-in account after you choose to continue. The cards and the link to Cloud Sync contain no tool breakdown or memory text.
+Your agents can already share one local history. Cloud Sync makes new memories available to your connected agents wherever you work. After the cards, you can explore a trial, connect an existing account or check sync status. Opening the recap does not start a trial. The website checks your signed-in account after you choose to continue. The cards and the link to Cloud Sync contain no tool breakdown or memory text.
 
-If you set up local memory and have no previous Cloud Sync activity on this computer, the end slide highlights **Start my free 30-day trial** with the count from your current view. You can still share your card in one click. Dismiss the offer to put sharing first for the rest of the recap. Signing in alone won’t start a trial.
+If you set up local memory and have no previous Cloud Sync activity on this computer, the end slide shows **Bring your memory everywhere.** above **Start my free 30-day trial**. Your memory count stays with your active days. You can still choose **Share My Card** to open the card picker. Dismiss the offer to put sharing first for the rest of the recap. Signing in alone won’t start a trial.
 
 ## Other plugins
 
 The dedicated Cursor, Grok Bot, Cowork and OpenClaw plugins include instructions for using the terminal command. Each plugin needs its own update. A bot or remote workspace cannot read history from your personal computer through this command.
+
+## Wrapped launch handoff
+
+Keep `plugin/skills/2026/scripts/launch.json` blank until the opening post of the X thread is public.
+Set only `postUrl` to the permalink from @Claude_Memory in the form
+`https://x.com/Claude_Memory/status/<numeric-id>`. Remove tracking parameters.
+An empty or invalid URL disables invitations and the X link. The recap still works.
+The file ships with the plugin. Changing it requires distributing an updated build.
+
+Before release, use a test profile with local 2026 history and approved hooks.
+Check Claude Code and Codex in a terminal and in their desktop coding sessions.
+
+1. Start a new session. Verify the local memory and active-day counts and try
+   `/2026` in Claude or `$claude-mem:2026` in Codex. Use a separate fresh profile
+   to test each first impression. Slow counts can defer the invitation to a later session.
+2. On a profile that hasn't opened the recap, check compaction after 24 hours.
+   All hosts using the same local data directory share four opportunities at most,
+   one per rolling day. A hook message counts even if the floating panel skips a background window.
+   After the welcome and optional compact reminder, follow-ups
+   are eligible on days three and seven. Missed slots are skipped.
+3. Click the memory count to show keyboard hints on the buttons. Press Enter with the field empty
+   to open the first post on X. Type `/2026` and press Enter for the recap.
+   Press Esc to permanently dismiss this campaign for the local profile.
+   You can also click **View recap**, **Support on X** or **×** (permanent dismissal). Check that typing in the host composer
+   still works normally. A panel timeout leaves later reminders eligible.
+4. Verify the thread opens only on request and never likes or reposts anything.
+   Opening X leaves the recap available. A successful nonempty interactive
+   recap or dismissal ends reminders across clients sharing this profile.
+   The recap command still works after dismissal.
+
+### Measuring recap runs
+
+When anonymous telemetry is enabled, the launcher reports one
+`wrapped_2026_started` per render attempt after it finds Bun. A saved recap
+reports `wrapped_2026_generated`, a saved empty-history page reports
+`wrapped_2026_empty`, and a render error or timeout reports `wrapped_2026_failed`.
+A saved file does not prove anyone opened or watched it. Delivery is best effort,
+so some starts can lack a result. Missing Bun and failures before the launcher
+starts are outside these counts.
+
+Filter `trigger` to `skill` for direct agent launches, `cli` for the terminal
+command, `menu` for its interactive menu or `popup` for the native button
+and shortcut. Each retry is a new attempt. Count distinct anonymous IDs for
+reporting installations. Exclude popup clicks and host skill loads from run
+totals to avoid double counting. Help, dismissal, opening X, CI, `--no-open`
+and reopening the saved HTML do not report runs. Set `DO_NOT_TRACK=1` to
+opt out. No report contents, arguments, paths or error text are sent.
+
+### Measuring the 2026 invitation
+
+With [anonymous telemetry](https://docs.claude-mem.ai/telemetry) enabled, the native
+panel reports one `wrapped_2026_popup_shown` event when it closes. The OS must
+report a visible panel or a person must activate a control. Counts can lag by
+the time the panel stays open. Background skips, text fallbacks and the manual
+menu are excluded. No memory totals, titles, typed text or paths are included.
+
+Count distinct anonymous telemetry IDs for reach. Filter the same event by
+`outcome = view_recap` or `outcome = support_x` for button or shortcut use.
+The other outcomes are `dismissed` and `closed`. Opening X does not confirm a
+repost. Opening the private HTML still makes no network request.
+
+A recap opened from the panel carries the fixed checkout label
+`trial_entry=wrapped_popup`. Count distinct accounts on the server's
+`cloud_sync_trial_started` event with that entry and `campaign=year_in_review_2026`.
+A direct recap keeps `trial_entry=skills`. The label travels only on the Cloud
+Sync link and never contains an anonymous ID. Compare these aggregate counts
+separately. One person can have multiple installations, a trial can start later,
+and no account-to-installation join is made.
+
+### Where the popup appears on macOS
+
+In Claude Desktop and Codex Desktop, the popup centers 12 points above
+the message box when macOS exposes its position. It follows the box when
+you toggle the sidebar. This uses existing Accessibility access to check
+control roles and bounds. It never requests permission or reads your draft.
+In supported terminals it centers horizontally near the bottom of the
+active window, without reading terminal contents. When geometry is unavailable,
+the popup falls back to the window or screen center.
+
+### Where keyboard shortcuts work
+
+Claude Code and Codex session hooks can show a message. They don't control
+the chat input. The floating panel supports recognized Claude Desktop coding
+sessions and Codex Desktop on macOS and native Windows. It also recognizes
+Apple Terminal, iTerm2, Ghostty and WezTerm on macOS, and Windows Terminal
+and WezTerm on Windows. Windows uses a local WPF view when Windows PowerShell
+and local policy allow the bundled script. WSL and restricted hosts can use
+the text command. Shortcuts work only while the memory count has focus. It never
+types into the host, listens globally or reads the terminal behind a session.
+Set `CLAUDE_MEM_WRAPPED_PANEL=off` to use only hook messages.
+
+For other terminals, multiplexers or a hidden panel, run
+`npx claude-mem@latest 2026 --menu` **in a local interactive shell** during
+the campaign. It supports the same keys. Ctrl+C closes without dismissal.
+The normal Codex composer uses `$claude-mem:2026` for the skill.
+The hook message depends on the host's display support.
+
+Use `npx claude-mem@latest 2026 --dismiss` to dismiss locally, or set
+`CLAUDE_MEM_ANNOUNCEMENTS=off` in the host environment. Both switches also accept "off" in
+`~/.claude-mem/settings.json` or the active data directory’s settings file.
+An opt-out in either location wins. Timing and cached
+aggregate counts live in `year-in-review/announcements-2026.sqlite` under the
+local profile. The campaign ends January 13, 2027 at 08:00 UTC.
