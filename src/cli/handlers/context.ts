@@ -26,6 +26,7 @@ import { logger } from '../../utils/logger.js';
 import { loadFromFileOnce } from '../../shared/hook-settings.js';
 import { isCompactionNoteEnabled } from '../../shared/compaction-note.js';
 import { shouldTrackProject } from '../../shared/should-track-project.js';
+import { ensureRepositoryWatcher } from '../../shared/repository-recall.js';
 import { isProjectExcluded } from '../../utils/project-filter.js';
 import { readStaleMarker } from '../../shared/oauth-token.js';
 import { clipUtf16 } from '../../shared/relayed-text.js';
@@ -73,6 +74,7 @@ import {
   type TeamBrainBrief,
   type TeamBrainResult,
 } from '../../shared/teambrain.js';
+import { teamBriefOn } from '../../shared/folder-context.js';
 
 /**
  * How long SessionStart waits for the TeamBrain brief. It is asked at the
@@ -630,6 +632,10 @@ export const contextHandler: EventHandler = {
       return emptyResult;
     }
 
+    // Restart the optional local repository watcher once per session if enabled
+    // (detached, non-blocking; exits immediately if already running).
+    ensureRepositoryWatcher();
+
     const context = getProjectContext(cwd);
     const port = getWorkerPort();
 
@@ -670,9 +676,12 @@ export const contextHandler: EventHandler = {
 
     // TeamBrain brief: a per-session notice, never part of the cacheable
     // context body. Asked now so its budget overlaps the local context read;
-    // the request never rejects, and it is not asked at all without a team.
+    // the request never rejects, and it is not asked at all without a team
+    // or in a folder whose sessions were chosen to start without it.
     const teamBrain = teamBrainConnection(settings);
-    const teamBriefRequest = teamBrain ? fetchTeamBrief(teamBrain, context.primary, TEAM_BRIEF_TIMEOUT_MS) : null;
+    const teamBriefRequest = teamBrain && teamBriefOn(settings, context.primary)
+      ? fetchTeamBrief(teamBrain, context.primary, TEAM_BRIEF_TIMEOUT_MS)
+      : null;
 
     // Codex already receives the timeline through additionalContext. Repeating
     // it as systemMessage can push SessionStart stdout past Codex's hook-output

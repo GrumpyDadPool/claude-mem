@@ -4,6 +4,7 @@ import { relativeTimePlaceholder } from '../../../shared/context-cache.js';
 import { isOwnerGoalsList } from '../../work-view/owner-goals.mjs';
 import { isMyRulesList } from '../../work-view/my-rules.mjs';
 import { isMyFocusList } from '../../work-view/my-focus.mjs';
+import { isTopOfMindList } from '../../work-view/top-of-mind-lists.mjs';
 import { isSharedWorkList } from '../../work-view/shared-records.mjs';
 import { isClosedWorkStateStatus } from '../../work-view/work-state-status.mjs';
 
@@ -28,7 +29,7 @@ export interface FoldedWorkStateList {
   state: WorkStateFields;
   stateUpdatedAtEpoch: number | null;
   /** Latest fields of each task, in first-seen order. */
-  tasks: Map<string, { fields: WorkStateFields; updatedAtEpoch: number }>;
+  tasks: Map<string, { fields: WorkStateFields; updatedAtEpoch: number; /** Row id of the write that created the task, its stable handle for closing. */ id: number }>;
 }
 
 /** Replay one list's entries in order; the latest value of each key wins. */
@@ -42,20 +43,25 @@ export function foldWorkStateList(entries: WorkStateEntry[]): FoldedWorkStateLis
       continue;
     }
     const taskKey = String(taskName);
+    const existing = folded.tasks.get(taskKey);
     folded.tasks.set(taskKey, {
-      fields: { ...folded.tasks.get(taskKey)?.fields, ...entry.fields },
+      fields: { ...existing?.fields, ...entry.fields },
       updatedAtEpoch: entry.created_at_epoch,
+      // The creating write's row id stays the item's handle even as later writes update it.
+      id: existing?.id ?? entry.id,
     });
   }
   return folded;
 }
 
-/** `key=value` pairs; null values are skipped because null clears a key. */
-function formatFields(fields: WorkStateFields, omittedKeys: string[]): string {
-  return Object.entries(fields)
-    .filter(([key, value]) => !omittedKeys.includes(key) && value !== null)
-    .map(([key, value]) => `${key}=${String(value)}`)
-    .join(', ');
+/** `key=value` pairs; null values are skipped because null clears a key. Leading pairs go first. */
+function formatFields(fields: WorkStateFields, omittedKeys: string[], leading: string[] = []): string {
+  return [
+    ...leading,
+    ...Object.entries(fields)
+      .filter(([key, value]) => !omittedKeys.includes(key) && value !== null)
+      .map(([key, value]) => `${key}=${String(value)}`),
+  ].join(', ');
 }
 
 function updatedAgo(epoch: number, nowEpoch: WorkStateClock): string {
@@ -65,19 +71,21 @@ function updatedAgo(epoch: number, nowEpoch: WorkStateClock): string {
 
 /**
  * Lines for one list. A closed list hides its state line but still shows any
- * task left open in it; `includeClosed` shows everything.
+ * task left open in it; `includeClosed` shows everything. `showTaskIds` leads
+ * each task line with its stable `id=<row id>` so a caller can close it by id.
  */
 export function renderWorkStateList(
   listName: string,
   folded: FoldedWorkStateList,
   nowEpoch: WorkStateClock,
   includeClosed: boolean = false,
+  showTaskIds: boolean = false,
 ): string[] {
   const taskLines = [...folded.tasks.entries()]
     .filter(([, task]) => includeClosed || !isClosedWorkStateStatus(task.fields.status))
     .map(([taskName, task]) => {
       const status = task.fields.status === undefined || task.fields.status === null ? '' : `[${String(task.fields.status)}] `;
-      const details = formatFields(task.fields, ['task', 'status']);
+      const details = formatFields(task.fields, ['task', 'status'], showTaskIds ? [`id=${task.id}`] : []);
       return `  - ${status}${taskName}${details ? ` (${details})` : ''}, ${updatedAgo(task.updatedAtEpoch, nowEpoch)}`;
     });
 
@@ -94,7 +102,7 @@ export function renderWorkStateList(
 }
 
 /** Lines for every list in `entries`, the most recently written list first. */
-export function renderWorkStateLines(entries: WorkStateEntry[], nowEpoch: WorkStateClock, includeClosed: boolean = false): string[] {
+export function renderWorkStateLines(entries: WorkStateEntry[], nowEpoch: WorkStateClock, includeClosed: boolean = false, showTaskIds: boolean = false): string[] {
   entries = entries.filter(entry => !isSharedWorkList(entry.list_name));
   const entriesByList = new Map<string, WorkStateEntry[]>();
   const listProjectCounts = new Map<string, number>();
@@ -125,7 +133,7 @@ export function renderWorkStateLines(entries: WorkStateEntry[], nowEpoch: WorkSt
       const label = (listProjectCounts.get(first.list_name) ?? 0) > 1
         ? `${first.list_name} [${first.scope_project ?? first.project}]`
         : first.list_name;
-      return renderWorkStateList(label, foldWorkStateList(listEntries), nowEpoch, includeClosed);
+      return renderWorkStateList(label, foldWorkStateList(listEntries), nowEpoch, includeClosed, showTaskIds);
     });
 }
 
@@ -136,7 +144,7 @@ export function renderWorkStateLines(entries: WorkStateEntry[], nowEpoch: WorkSt
  * ~/.claude-mem/MY-RULES.md instead. Shared My Work records never show.
  */
 export function isSessionStartWorkStateList(listName: string): boolean {
-  return !isOwnerGoalsList(listName) && !isMyRulesList(listName) && !isMyFocusList(listName) && !isSharedWorkList(listName);
+  return !isOwnerGoalsList(listName) && !isMyRulesList(listName) && !isMyFocusList(listName) && !isTopOfMindList(listName) && !isSharedWorkList(listName);
 }
 
 /**

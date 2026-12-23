@@ -2,6 +2,7 @@
 // HookResult and MUST NOT call process.stderr.write / process.stdout.write /
 // console.* / process.exit. logger.* calls are DIAGNOSTIC; thrown errors are
 // caught by hookCommand, logged, and answered with a no-op (never exit 2).
+import { repositoryRecall } from '../../shared/repository-recall.js';
 import type { EventHandler, NormalizedHookInput, HookResult } from '../types.js';
 import {
   executeWithWorkerFallback as defaultExecuteWithWorkerFallback,
@@ -33,6 +34,7 @@ import {
 import { isServerClientError } from '../../services/hooks/server-client.js';
 import { readProjectModeId } from '../../utils/project-mode-file.js';
 import { branchHeadBody, readBranchHead } from '../../utils/git-head.js';
+import { isTopOfMindEnabled } from '../../services/top-of-mind/ask.js';
 
 interface SessionInitResponse {
   sessionDbId: number;
@@ -188,6 +190,43 @@ export async function savedRulesForFiles(input: NormalizedHookInput, filePaths: 
   if (files.length === 0) return '';
   return fetchMatchingRules({ files, cwd, sessionId, reserveChars }, normalizePlatformSource(input.platform),
     Date.now(), dependencies.getSessionInitRequestTimeoutMs());
+}
+
+/** What /api/top-of-mind/ask is asked about one prompt. */
+interface TopOfMindQuery {
+  prompt: string;
+  project: string;
+  contentSessionId: string;
+  platformSource: string;
+  agentId?: string;
+  observerClaudeConfigDir?: string | null;
+}
+
+/**
+ * The top-of-mind lines for a prompt, or '' when nothing fits, the budget is
+ * spent, or the call fails: top of mind never holds up or fails the prompt.
+ * The worker gets the time left as its own budget, so it gives up on a slow
+ * model before this request times out.
+ */
+async function fetchTopOfMind(query: TopOfMindQuery, startedAt: number, budgetMs: number): Promise<string> {
+  const leftMs = remainingSessionInitTimeoutMs(startedAt, budgetMs);
+  if (leftMs < SESSION_INIT_MIN_REMAINING_TIMEOUT_MS) {
+    logger.warn('HOOK', 'session-init: skipping top of mind because the prompt budget is spent', { contentSessionId: query.contentSessionId, remainingMs: leftMs });
+    return '';
+  }
+  try {
+    // Every host spends what is left of the prompt budget, Codex too: a Haiku answer took 2.0 to 4.1 s (measured
+    // 2026-12-23), so Codex's 2 s request cap would wait on every prompt and show nothing. The worker is already up.
+    const result = await dependencies.executeWithWorkerFallback<{ context?: string }>(
+      '/api/top-of-mind/ask', 'POST', { ...query, budgetMs: Math.floor(leftMs) }, { timeoutMs: leftMs },
+    );
+    return !dependencies.isWorkerFallback(result) && typeof result?.context === 'string' ? result.context : '';
+  } catch (error) {
+    logger.warn('HOOK', 'session-init: top of mind failed, continuing without it', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return '';
+  }
 }
 
 const sessionInit = {
@@ -492,9 +531,36 @@ const sessionInit = {
       additionalContext = [rules, additionalContext].filter(Boolean).join('\n\n');
     }
 
+    // Top of mind: the owner's marked rules and tools that fit this prompt, asked with what is left of the budget.
+    // The agent waits for it; a late or failed answer adds nothing. Off, nothing is asked.
+    if (isTopOfMindEnabled(settings.CLAUDE_MEM_TOP_OF_MIND) && !initResult.skipped && !requireRecordedPrompt
+        && input.platform !== 'windsurf' && prompt !== '[media prompt]' && !PRIVATE_TAG.test(prompt) && !isInternalProtocolPayload(prompt)) {
+      const topOfMind = await fetchTopOfMind({
+        prompt: stripMemoryTags(prompt),
+        project,
+        contentSessionId: sessionId,
+        platformSource,
+        ...(input.agentId ? { agentId: input.agentId } : {}),
+        ...(observerClaudeConfigDir !== undefined ? { observerClaudeConfigDir } : {}),
+      }, sessionInitStartedAt, sessionInitTimeoutMs);
+      if (topOfMind) additionalContext = [additionalContext, topOfMind].filter(Boolean).join('\n\n');
+    }
+
     logger.info('HOOK', `INIT_COMPLETE | sessionDbId=${sessionDbId} | promptNumber=${promptNumber} | project=${project}`, {
       sessionId: sessionDbId
     });
+
+    // Run only for a visible, recorded turn after normal memory and rules have priority.
+    if (settings.CLAUDE_MEM_REPO_RECALL_PAUSED !== 'true' && !initResult.skipped &&
+        !requireRecordedPrompt && input.platform !== 'windsurf' && prompt !== '[media prompt]' &&
+        !PRIVATE_TAG.test(prompt) && !isInternalProtocolPayload(prompt)) {
+      const locations = await repositoryRecall(
+        { cwd, project, sessionId, prompt: stripMemoryTags(prompt) },
+        remainingSessionInitTimeoutMs(sessionInitStartedAt, sessionInitTimeoutMs),
+        undefined, additionalContext ?? '',
+      );
+      if (locations) additionalContext = [additionalContext, locations].filter(Boolean).join('\n\n');
+    }
 
     const asks = Array.isArray(initResult.teamAppAsks) ? initResult.teamAppAsks : [];
     return {

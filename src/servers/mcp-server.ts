@@ -64,13 +64,16 @@ import {
 import { normalizePlatformSource, withDefaultPlatformSource } from '../shared/platform-source.js';
 import {
   getAdvertisedMcpToolsForRuntime,
+  REPO_INDEX_TOOL_NAMES,
   TEAMBRAIN_TOOL_NAMES,
   withoutDisabledWorkStateTools,
+  withoutUnenrolledRepoIndexTools,
   withoutUnjoinedTeamBrainTools,
   withRuntimeRecallSchemas,
   WORK_STATE_TOOL_NAMES,
 } from './mcp-tool-visibility.js';
 import { loadFromFileOnce, readLocalApiToken } from '../shared/hook-settings.js';
+import { repoIndexTraceEnabled, repositoryTrace } from '../shared/repository-recall.js';
 import { teamBrainConnection } from '../shared/teambrain.js';
 import { isWorkStateBatchEnabled, isWorkStateEnabled } from '../shared/work-state-setting.js';
 import { parseWorkStateWriteArgs } from '../shared/work-state-batch.js';
@@ -82,6 +85,7 @@ import { withWorkerRestartOnRefusedConnection } from './worker-restart.js';
 import { ProgressiveSearchError, progressiveSearchToolError } from '../shared/progressive-search.js';
 import { formatMcpPayload, formatWorkerMcpResponse, formatWorkStateMcpResponse, mcpTextResult, workerFailureText, serverFailureText, type McpTextPurpose, type McpTextResult } from './mcp-text-format.js';
 import { getRequestCwd, runWithCwd } from './request-context.js';
+import { TOP_OF_MIND_KINDS, TOP_OF_MIND_MARK_EVENTS, TOP_OF_MIND_STATUSES } from '../services/work-view/top-of-mind-lists.mjs';
 import { readBranchHead } from '../utils/git-head.js';
 import { parseHttpArgs, startMcpHttpServer, type CwdResolver, type McpHttpOptions } from './mcp-http.js';
 import { createStdioCwdResolver } from './mcp-project-cwd.js';
@@ -618,7 +622,7 @@ async function workStateWriteGrouped(args: any): Promise<McpTextResult> {
 const WORK_STATE_WRITE_FORMS: Record<BatchEnabled, McpToolDefinition> = (() => {
   const base = {
     name: 'work_state_write',
-    description: `Your canonical to-do list and working state for this project, kept across sessions: whatever is still open is shown at the start of every session. Each call appends one entry to a list. To-do item: fields {"task": "<name>", "status": "todo" | "doing" | "done" | "dropped", ...details}. State on the list itself: any other fields (the latest value of each key wins; null clears a key; "status": "done" closes the list). Returns what is still open in the list. The serialized fields object must be at most ${MAX_WORK_STATE_FIELDS_JSON_CHARS} characters as JSON; longer payloads are rejected. Params: list (required), fields (required).`,
+    description: `Your canonical to-do list and working state for this project, kept across sessions: whatever is still open is shown at the start of every session. Each call appends one entry to a list. To-do item: fields {"task": "<name>", "status": "todo" | "doing" | "done" | "dropped", ...details}. Close a task with its exact task string, or by the id work_state_read shows: {"close_task_id": <id>} (status defaults to "done"). State on the list itself: any other fields (the latest value of each key wins; null clears a key; "status": "done" closes the list). Returns what is still open in the list. The serialized fields object must be at most ${MAX_WORK_STATE_FIELDS_JSON_CHARS} characters as JSON; longer payloads are rejected. Params: list (required), fields (required).`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -1036,7 +1040,7 @@ Optional Dumb search: \`dumb_search({query, project})\`. Doesn’t reason about 
   WORK_STATE_WRITE_FORMS.false,
   {
     name: 'work_state_read',
-    description: "Read this project's to-do lists and working state written with work_state_write: every open item, or one list, with done and dropped items when includeClosed is true. Params: list, includeClosed.",
+    description: "Read this project's to-do lists and working state written with work_state_write: every open item, or one list, with done and dropped items when includeClosed is true. Each task line carries its stable id for close_task_id. Params: list, includeClosed.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -1048,6 +1052,53 @@ Optional Dumb search: \`dumb_search({query, project})\`. Doesn’t reason about 
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
     handler: async (args: any) => callWorker('/api/work-state', {
       query: { cwd: getRequestCwd(), list: args?.list, includeClosed: args?.includeClosed },
+      text: true,
+    }),
+  },
+  {
+    name: 'top_of_mind',
+    description: "Top of mind: the user's standing rules and the tools for their jobs, kept as marks on the observations where they gave them; repeats and use push an item up, time pushes it down. With a prompt (a task you are about to start, or a helper's brief), asks which items fit it and returns only those lines, or says nothing fits. Without a prompt, lists top of mind ranked, with score, kind, text, steps, observation id and item id. Params: prompt, project.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'The task or brief to check top of mind against. Leave out to list top of mind.' },
+        project: { type: 'string', description: 'The project the work is in (defaults to this checkout); recorded with what is shown.' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    handler: async (args: any) => {
+      const prompt = typeof args?.prompt === 'string' ? args.prompt.trim() : '';
+      if (!prompt) return callWorker('/api/top-of-mind', { query: { format: 'text' }, text: true });
+      const project = typeof args?.project === 'string' && args.project.trim() ? args.project.trim() : currentCheckout().primary;
+      return callWorker('/api/top-of-mind/ask', { body: { prompt, project, format: 'text' }, text: true });
+    },
+  },
+  {
+    name: 'top_of_mind_mark',
+    description: "Mark an observation as one of the user's standing rules or the tool for a job, so it is checked on every prompt (see the top-of-mind skill for when). observation: its observation:<43> id, or a local observation id from search. kind: rule or tool. text: one line, the rule in the user's words or what the tool is for. skill: where the steps are (a skill name, an observation:<43> id or an https link). Marking an item again records a repeat; pass event \"correction\" when the user corrected a reach for it, and status \"off\" to take it out of top of mind (it stays searchable). One strong reaction is not a repeat. Params: observation, kind, text (required), skill, status, event.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        observation: { type: ['string', 'number'], description: 'The observation: observation:<43 characters> id, or a local observation id' },
+        kind: { type: 'string', enum: [...TOP_OF_MIND_KINDS], description: 'rule: a standing rule. tool: the tool or steps for a job' },
+        text: { type: 'string', description: "One line, at most 280 characters: the rule in the user's words, or what the tool is for" },
+        skill: { type: 'string', description: 'Where the steps are: a skill name, an observation:<43> id, or an https link' },
+        status: { type: 'string', enum: [...TOP_OF_MIND_STATUSES], description: 'on (default) keeps it in top of mind; off takes it out' },
+        event: { type: 'string', enum: [...TOP_OF_MIND_MARK_EVENTS], description: 'For an item already marked: repeat (default) when the user said it again, correction when they corrected a reach for it' },
+      },
+      required: ['observation', 'kind', 'text'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    handler: async (args: any) => callWorker('/api/top-of-mind/mark', {
+      body: {
+        observation: args?.observation, kind: args?.kind, text: args?.text,
+        ...(args?.skill !== undefined ? { skill: args.skill } : {}),
+        ...(args?.status !== undefined ? { status: args.status } : {}),
+        ...(args?.event !== undefined ? { event: args.event } : {}),
+        format: 'text',
+      },
       text: true,
     }),
   },
@@ -1446,6 +1497,36 @@ Optional Dumb search: \`dumb_search({query, project})\`. Doesn’t reason about 
       if (typeof name !== 'string' || name.trim() === '') throw new Error('Missing required argument: name');
       return await callWorker(`/api/corpus/${encodeURIComponent(name)}/reprime`, { body: rest, streamCorpusProgress: true });
     }
+  },
+  {
+    name: 'repo_index_trace',
+    description: 'Opt-in one-shot structural trace for an enrolled local repository: returns current reviewed checkout decisions, ranked entry points (real code ahead of generated/fixture files), multi-hop import blast radius and dependencies, per-file staleness notices, and line-numbered snippets. Call first when exploring or assessing impact in an enrolled checkout; skip in unenrolled repos.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Symbol name, file name, or natural-language question about the codebase' },
+        depth: { type: 'number', description: 'Import graph traversal depth (1-3, default 2)' },
+        include_code: { type: 'boolean', description: 'Include verbatim line-numbered source snippets for current entry points (default true)' }
+      },
+      required: ['query'],
+      additionalProperties: false
+    },
+    annotations: READ_ONLY_TOOL_ANNOTATIONS,
+    handler: async (args: any) => {
+      if (selectRuntime() === 'server') {
+        return mcpTextResult(
+          'repo_index_trace requires worker runtime. Switch to local worker runtime or use built-in Read/Grep/Glob tools.',
+          true,
+        );
+      }
+      const result = await repositoryTrace({
+        cwd: getRequestCwd(),
+        query: typeof args?.query === 'string' ? args.query : '',
+        depth: typeof args?.depth === 'number' ? args.depth : undefined,
+        include_code: typeof args?.include_code === 'boolean' ? args.include_code : undefined,
+      });
+      return mcpTextResult(result.text);
+    }
   }
 ];
 
@@ -1473,11 +1554,13 @@ function createMcpServer(getCwd?: CwdResolver): Server {
   const workStateWriteForm = WORK_STATE_WRITE_FORMS[
     isWorkStateBatchEnabled(loadFromFileOnce().CLAUDE_MEM_WORK_STATE_BATCH_ENABLED) ? 'true' : 'false'
   ];
+  const runtime = selectRuntime();
   const toolInstructions = mcpServerInstructions({
     language: ModeManager.getInstance().languageForMode(loadFromFileOnce().CLAUDE_MEM_MODE),
-    runtime: selectRuntime(),
+    runtime,
     workStateEnabled: workStateRuleIncluded,
     memoryInstructionsEnabled: loadFromFileOnce().CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED !== 'false',
+    repoIndexEnabled: runtime === 'worker' && repoIndexTraceEnabled(),
   });
   const instructions = claudeCodeAlreadyLoadsInstructions(toolInstructions) ? '' : toolInstructions;
   const server = new Server(
@@ -1499,12 +1582,15 @@ function createMcpServer(getCwd?: CwdResolver): Server {
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     const runtime = selectRuntime();
-    const advertisedTools = withoutUnjoinedTeamBrainTools(
-      withoutDisabledWorkStateTools(
-        withRuntimeRecallSchemas(getAdvertisedMcpToolsForRuntime(tools, runtime), runtime),
-        workStateEnabled(),
+    const advertisedTools = withoutUnenrolledRepoIndexTools(
+      withoutUnjoinedTeamBrainTools(
+        withoutDisabledWorkStateTools(
+          withRuntimeRecallSchemas(getAdvertisedMcpToolsForRuntime(tools, runtime), runtime),
+          workStateEnabled(),
+        ),
+        teamBrainJoined(),
       ),
-      teamBrainJoined(),
+      repoIndexTraceEnabled(),
     );
     return {
       tools: advertisedTools.map(advertised => {
@@ -1557,6 +1643,21 @@ function createMcpServer(getCwd?: CwdResolver): Server {
         }],
         isError: true
       };
+    }
+
+    if ((REPO_INDEX_TOOL_NAMES as readonly string[]).includes(tool.name)) {
+      if (selectRuntime() === 'server') {
+        recordTool('error');
+        return mcpTextResult(
+          'repo_index_trace requires worker runtime. Switch to local worker runtime or use built-in Read/Grep/Glob tools.',
+          true,
+        );
+      }
+      if (!repoIndexTraceEnabled()) {
+        const result = await repositoryTrace({ cwd: '', query: '' });
+        recordTool('ok');
+        return mcpTextResult(result.text);
+      }
     }
 
     try {
