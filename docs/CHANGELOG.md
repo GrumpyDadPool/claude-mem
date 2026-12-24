@@ -4,6 +4,154 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [17.20.2] - 2026-12-24
+
+### MiniMax models work again through a gateway or alias
+
+- **The observer no longer fails on every request to MiniMax M3.1 or M4.** These models always think, so they refuse a request that turns reasoning off with "requires adaptive thinking". Claude-Mem did not recognize that wording, treated it as a fatal error and dropped every observation. It now resends the request once without the reasoning setting, the same recovery it already used for OpenRouter models whose reasoning cannot be turned off. (#7929 by @mcgrapeng)
+- The Pi extension now honors `CLAUDE_MEM_SESSION_START_INCLUDE_ALL_SOURCES`. With it on, a Pi session starts with memories recorded in your other tools too, as Claude Code, OpenCode and OMP already did. (#7929 by @mcgrapeng)
+
+### Providers and sync
+
+- New Sidehop preset for the OpenAI-compatible provider. The guide notes that Sidehop passes requests on to other model companies, some of which may keep request content under their own terms. (by @hotairbag)
+- An IPv6 address only counts as a private local server, which needs no API key, when its whole first group matches a private prefix. (#7875 by @xqnode)
+- Cloud Sync hub URLs with a bare `?` or `#` are rejected. (#7927 by @xqnode)
+
+### More secrets redacted before anything is saved
+
+- New token and key types: all GitLab tokens (#7838), all Doppler tokens (#7841), Supabase secret keys (#7843), Telegram bot tokens (#7845), Cloudflare API keys and tokens (#7847), PlanetScale tokens and database passwords (#7868), New Relic user API keys (#7870), Docker organization access tokens (#7900), Google OAuth client secrets (#7909), Figma personal access tokens (#7911) and Tailscale keys (#7913). By @KhadeerBasha1232.
+- Cookies passed to curl with `-b` or `--cookie`, including after a quoted path or a continued line (#7849, #7923), AWS credentials passed as a command argument (#7851), a URL password that contains an `@` (#7856) and a private key cut off before its END line (#7858). The output of more commands that print credentials is dropped (#7854, #7915). By @KhadeerBasha1232.
+
+### Folder CLAUDE.md files
+
+- `generate` stays out of excluded folders, honors the local-file setting, includes observations from merged worktrees, cleans generated files in tracked folders it skips by name, and writes to a folder named like its parent and to the top folder of a submodule. (#7825, #7827, #7828, #7836, #7917, #7919 by @KhadeerBasha1232)
+- Standalone regeneration includes merged worktree observations, honors local files, handles mixed timestamps and keeps your own Markdown examples during cleanup. (#7829, #7830, #7831, #7832 by @priy-anshugupta)
+- A title with a `|` or a line break stays on one table row. (#7826 by @ryrenz)
+
+### Uninstall removes what it added, and only that
+
+- Uninstall now removes the Roo Code MCP server and rules file (#7861), the context section in `WARP.md` and `copilot-instructions.md` (#7864), caches and logs in the folders each OS really uses (#7880), the Grok Build rules file from every installed folder (#7890), the Cursor context rule from every registered checkout (#7892) and the Windsurf context file from every registered workspace (#7894). OpenClaw and OpenCode configs without Claude-Mem in them are left untouched (#7896). By @KhadeerBasha1232.
+
+### Integrations
+
+- Windsurf refreshes its rules file when new memory is saved and keeps saved context when you reinstall with the worker down. (#7884, #7886 by @KhadeerBasha1232)
+- Goose follows `XDG_CONFIG_HOME` and `GOOSE_PATH_ROOT`, and keeps capturing when the digest size setting is not a number. (#7888, #7903 by @KhadeerBasha1232)
+- Hindsight logs why it rejected an observation. (#7898 by @KhadeerBasha1232)
+- OMP keeps recalled memory in the same place in the prompt across turns, so prompt caching keeps working. (#7878 by @anzhen-tech)
+- In VS Code, the saved prompt is what you typed, not the file you had open. (#7926 by @tanmaythanvi)
+- Hooks recognize internal folders written with a trailing separator or different Windows casing. (#7872 by @xqnode)
+- File paths in prompts are matched only between paired quotes. (#7928 by @xqnode)
+- Codex config parsing rejects non-scalar Unicode escapes in quoted keys. (#7812 by @rtmalikian)
+
+### Search, viewer and My Work
+
+- Stop words no longer crowd out better `dumb_search` matches. (#7852 by @guosh996)
+- File context ranks the sessions that changed a file first, whatever form its path was saved in. (#7921 by @KhadeerBasha1232)
+- The viewer lists a merged project once, under its target, and shows observations and summaries from chained merges. (#7807 by @xfurqan0, #7816 by @HEOJUNFO)
+- Timeline queries keep the session summary's branch, and tool-use search handles seconds and milliseconds alike across date filters and ordering. (#7808, #7810 by @dark13b)
+- Recovered tool uses are ordered and stamped by the actual moment they happened. (#7814 by @shuhuNB515)
+- The repository index ranks recent repositories by normalized session time. (#7881 by @priy-anshugupta)
+- A submodule inside a linked worktree is filed under its superproject. (#7824 by @KhadeerBasha1232)
+- My Work's background sync no longer pegs a CPU core at 100% on large databases. (#7815 by @ajsai47)
+
+### Agent cost report
+
+- Charges are counted correctly: distinct events without API IDs are kept (#7818), distinct model and cache charges survive device imports (#7833), unrelated worktrees stay out of a project's spending (#7839), a merged PR is counted once across repository spellings (#7859) and coverage stops at the provider snapshot time (#7871). By @Afloat16.
+- Safer runs: invalid offline rates are rejected before the price table is copied (#7834), a stale print view is refreshed before a PDF export (#7862), the input database is kept when its snapshot folder is reused (#7865), a zero classifier budget sends no requests (#7866), rule outcomes are compared by Pacific calendar day (#7873) and stale labels for reused work item IDs are rejected (#7874). By @Afloat16.
+- A Codex fork is no longer charged for its parent's tokens, and a report that crosses a year shows both years. (#7905, #7907 by @KhadeerBasha1232)
+
+### Maintenance
+
+- Anonymous usage telemetry records how long the per-prompt top-of-mind check takes. (#7804)
+- Refresh, checkout and scan states each have one definition. (#7809 by @0xArx)
+- Steadier tests. (#7813; #7877, #7925 by @KhadeerBasha1232)
+
+## [17.20.1] - 2026-12-23
+
+### Search Claude-Mem before looking elsewhere
+
+- **Start with past work, even for an ordinary lookup.** Claude-Mem now asks connected agents to check memory before searching code, files, apps, the web or another memory system. Agents review the index, check the timeline around relevant hits and read only selected records. They can continue if memory is unavailable or has no relevant hits, and should verify current facts against live sources. (#7805)
+- **Carry the rule across agents.** Shared MCP instructions, native integrations and the copy-paste setup prompts include the same search order. Existing settings for MCP memory guidance and user-edited Antigravity rules are preserved. This is guidance for the host agent. It does not block host tools.
+
+## [17.20.0] - 2026-12-23
+
+### Top of mind: your standing rules, checked on every prompt
+
+- **Mark a rule or a tool once, and Claude-Mem brings it up when it fits.** Top of mind is a short ranked list of the rules you keep repeating and the tools you name for a job. Before each prompt, Claude-Mem asks your memory model one quick question, "does anything here apply to this prompt?", and adds only the lines that fit, or nothing. If the check fails or runs out of time, the prompt goes through unchanged. With nothing marked, no model call is made. (#7724)
+- **Agents can read and mark the list.** Two new MCP tools, `top_of_mind` and `top_of_mind_mark`, and a new `top-of-mind` skill. An item rises when it is marked, repeated or opened, drops when it is corrected, and fades with time. (#7724)
+- **The same list on every computer.** Top of mind travels through Cloud Sync alongside your synced to-do lists, and reaches the Claude Cowork plugin through cmem.ai. To turn the per-prompt check off, set `CLAUDE_MEM_TOP_OF_MIND` to `false`. (#7724)
+- **Older computers are left alone.** Computers on earlier versions never receive these rows, so they never show up there as to-dos. cmem.ai, the self-hosted sync API and the self-hosted sync hub all hold them back, and a computer that upgrades catches up once on its own. (#7724, #7732)
+- A top-of-mind check stops as soon as the prompt that asked for it is gone or out of time, instead of running on in the background. (#7760 by @VIOLETee0)
+
+### Use Claude-Mem in more places
+
+- **Agent Plugins 1.0.** A package in `integrations/agent-plugins` lets apps that support Agent Plugins 1.0, such as GitHub Copilot CLI, save and search memory through `claude-mem mcp`. It does not capture sessions automatically. (#7780 by @priy-anshugupta)
+- **JetBrains Air.** `npx claude-mem install --ide jetbrains-air` adds the MCP server to JetBrains' shared settings and keeps your other servers. It runs only when you choose it. (#7779 by @priy-anshugupta)
+- **Claude-Mem Lite 0.20.0 for OpenClaw** works with no extra server, adds a `claude_mem_decisions` tool to list, export and forget saved decisions, and can pass memories to a full Claude-Mem on the same computer when you turn that on. (#7720, #7721 by @ajsai47)
+- New guides: a "Works Everywhere" quickstart in the README (#7774 by @ajsai47), an OutSystems memory workflow (#7758 by @wzxsdf) and a NemoClaw sandbox check for OpenClaw (#7759 by @wzxsdf).
+
+### TeamBrain
+
+- When you join or share a TeamBrain, Claude-Mem asks, for each folder you pick, whether its sessions start with the team brief and whether to keep CLAUDE.md files of recent work in its subfolders. The sharing page has both switches for each folder, and `teambrain status` shows them. (#7756 by @Screddyice)
+
+### Local repository index, off by default
+
+- The Memory viewer's repository index page lists your recent Git repositories, so you can turn indexing on or off one repository at a time without a disk scan. A decision card in the feed can be pinned as a repository rule in one click; a repository that is not indexed yet asks first. (#7782 by @ajsai47)
+- Searching for an exact symbol name works even when the query has no other keywords. (#7789 by @liuyinchu)
+
+### Safer by default
+
+- The observer and Claude-Mem's other background Claude processes refuse messages sent by other Claude Code sessions on the same computer, so an unrelated message can no longer be stored as memory. (#7784 by @rigel905)
+- A public address that only starts like a private one, such as `10.example.com`, is no longer treated as a local model server that needs no API key. (#7716 by @rtmalikian)
+- Model servers on Docker service names, Tailscale and `.lan` addresses run without an API key, like other local servers. (#7753 by @LeviReisJs)
+- Secret redaction matches word boundaries correctly after escaped spaces. (#7729 by @zhengqiuyang)
+- `observer recover` and `backfill-titans` send the local API token, so they work when the worker requires it. (#7744 by @zhengqiuyang)
+
+### My Work records what you actually did
+
+- Commits, branches and pull requests are recorded however the command is written, including inside shell blocks or behind `timeout`. (#7737, #7755 by @LeviReisJs)
+- A pull request gets its own `--title`, not an earlier issue's, and a push that was only mentioned in a note or message is no longer listed. (#7741, #7757 by @LeviReisJs)
+- Temporary and agent folders are recognized in any Windows path spelling. (#7736 by @LeviReisJs)
+- Recent requests saved with older second-based times show up, and subagent results and tool activity line up correctly. (#7790, #7792 by @priy-anshugupta)
+- A refresh keeps running when its worker belongs to another user. (#7726 by @karthikodes)
+- A tapped suggestion card stays flat on phones. (#7746 by @HEOJUNFO)
+
+### Old and new timestamps agree
+
+- Records saved in seconds and records saved in milliseconds are compared as the same moment for prompts, hook matches, tool activity, observer gaps, the sync recovery preview, prompt retries and capture receipts. (#7728, #7731 by @shuhuNB515; #7765, #7766 by @Aashutosh-Mahajan; #7783, #7791 by @priy-anshugupta)
+
+### File context and rules
+
+- File and memory context follows `cd` and PowerShell `Set-Location` to the file a command reads, and works for wildcard and PowerShell reads. (#7771 by @Jivhesh, #7793 by @priy-anshugupta, #7754 by @LeviReisJs)
+- A file's history is found whatever the case of the drive letter. (#7743 by @LeviReisJs)
+- A file rule matches when the path is followed by `?` or a line range, and trigger words that start with the Turkish İ match. (#7733 by @LeviReisJs, #7788 by @xfurqan0)
+- A project `.claude-mem.json` saved with a byte-order mark is read correctly. (#7735 by @LeviReisJs)
+
+### Folder CLAUDE.md files
+
+- Folder files are written when the path has a space or `#`. (#7725 by @tanmaythanvi)
+- Regeneration keeps Unicode folder names, respects a zero observation count, counts direct children before limiting, and matches nested folders on Windows. (#7785, #7786, #7787 by @priy-anshugupta; #7767 by @Aashutosh-Mahajan)
+
+### Codex, Gemini, Goose and Hermes
+
+- Codex: a message sent while Codex is working keeps the turn, files changed by its patch tool are collected, removing the old `mcp-search` server removes only its own lines, and idle clients are recycled correctly. (#7773, #7775, #7769 by @Jivhesh; #7761 by @VIOLETee0)
+- Gemini: a queued rate-limit wait can be cancelled without waiting for earlier ones. (#7795 by @VIOLETee0)
+- Goose on Windows keeps non-ASCII prompts. (#7762 by @Aashutosh-Mahajan)
+- Hermes keeps the project name for non-ASCII folders and reaches the local worker past `HTTP_PROXY`. (#7764, #7763 by @Aashutosh-Mahajan)
+- The agent cost report keeps Codex usage across missing totals. (#7722 by @Afloat16)
+
+### Also fixed
+
+- Search no longer skips mixed memory results on later pages, and finds Windows folder records across non-ASCII case changes. (#7752 by @guosh996, #7719 by @Wrestle7)
+- Words that start with the Turkish İ are found in viewer filters, knowledge corpora and transcripts, and a title that contains `|` stays in one column of a search results table. (#7797, #7798 by @mubarizmuradov)
+- Text recovered from a damaged observation shows `<`, `&` and other characters instead of their `&lt;` and `&amp;` codes. (#7799 by @mubarizmuradov)
+- Context keeps emoji whole where text is shortened for a model, and work on the project folder itself is labeled `.` instead of a blank heading. (#7768 by @Jivhesh, #7770 by @karthikodes)
+- Smart read parses files on Windows without a C compiler. (#7751 by @tanmaythanvi)
+- Deliverables copy files whose Windows path differs in letter case or uses short 8.3 names. (#7717 by @tanmaythanvi)
+- Removing the only MCP entry from a JSONC settings file keeps its trailing comments. (#7745 by @zhengqiuyang)
+- Transcript parsing removes memory tags before shortening tool-only commands. (#7730 by @zhengqiuyang)
+- Settings show a saved Drex key as configured. (#7778 by @rigel905)
+
 ## [17.19.0] - 2026-12-23
 
 ### Your secrets stay out of memory
