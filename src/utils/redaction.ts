@@ -126,6 +126,25 @@ function matchAfterEscapedWhitespace<T extends RedactionPattern>(pattern: T): T 
 // A Cookie/Set-Cookie header value runs to a line end, a quote, a backtick, a
 // backslash (an escaped `\n` or `\"` in JSON text) or a `<` (a marker).
 const COOKIE_VALUE_CHAR = String.raw`[^\\\n\r"'\`<]`;
+// What follows `cookie:` or `cookie =` is often code or prose instead: `const
+// cookie = parse(header)`, `"cookie": "^1.0.2"`, `fix the cookie: it expires too
+// early`. So the value has to look like a cookie, in one of three ways.
+// It starts with a `name=`, after any cookies that have no name (`foo; sid=…`).
+// A name can hold one `:` (`koa:sess`). With more, text that repeats `cookie:`
+// would be read to its end again from each one.
+const COOKIE_NAME_CHAR = String.raw`[^\s=:;,/"'\`\\<>(){}]`;
+const COOKIE_NAME = String.raw`(?:${COOKIE_NAME_CHAR}*;[ \t]?)*${COOKIE_NAME_CHAR}+(?::${COOKIE_NAME_CHAR}+)?=`;
+// Or it holds an id: 12 or more hex, base64 or URL-encoded characters with a digit
+// among them. This finds a value that has no name (`COOKIE=53616c74…` in a .env
+// file) or sits in a printed object (`Cookie: {JSESSIONID=…}`). Shorter ones are
+// often names in code (`response1`, `Uint8Array`). Only the first 200 characters
+// are searched, which keeps text that repeats `cookie:` cheap. That is enough for
+// a Roblox cookie, whose id follows a warning of 115 characters.
+const COOKIE_ID = String.raw`${COOKIE_VALUE_CHAR}{0,200}?(?<![\w%+/-])(?=[\w%+/-]*\d)[\w%+/-]{12}`;
+// Or it is one word assigned without spaces, as in a .env file (`COOKIE=hunter2`,
+// `COOKIE="hunter2"`). The word has to end its line or string, so `cookie=header)`
+// and `document.cookie=name+value;` are left alone.
+const COOKIE_ENV_VALUE = String.raw`(?<=cookie=${OPTIONAL_QUOTE})[\w%/.~|-]{4,}[ \t]*(?:$|[\\\n\r"'\`])`;
 
 // Cookies given to curl as an option: `--cookie`, or `-b` alone or at the end of
 // combined flags (`-sSLb`). DevTools' "Copy as cURL" writes them this way. curl
@@ -179,7 +198,8 @@ const PREFILTER_COOKIE = /cookie/i;
 const PREFILTER_CURL_COOKIE = /curl|--cookie/i;
 const PREFILTER_AWS_SECRET = /aws_secret_access_key|secretaccesskey/i;
 const PREFILTER_AWS_SESSION = /aws_session_token|sessiontoken/i;
-const PREFILTER_GITHUB_PAT = /gh[oprsu]_|github_pat_/;
+const PREFILTER_AZURE_KEY = /accountkey|sharedaccesskey/i;
+const PREFILTER_GITHUB_PAT =/gh[oprsu]_|github_pat_/;
 const PREFILTER_GITLAB = /gl(?:pat|dt|rtr?|cbt|jsrt|ptt|ft|imt|agent|wt|soat|ffct|hcat|oas)-/;
 const PREFILTER_SLACK_WEBHOOK = /hooks\.slack\.com/i;
 const PREFILTER_DISCORD_WEBHOOK = /discord(?:app)?\.com/i;
@@ -199,6 +219,7 @@ const REDACTION_PREFILTERS: Record<string, (text: string) => boolean> = {
   aws_access_key: (t) => t.includes('AKIA') || t.includes('ASIA'),
   aws_secret_key: (t) => PREFILTER_AWS_SECRET.test(t),
   aws_session_token: (t) => PREFILTER_AWS_SESSION.test(t),
+  azure_connection_key: (t) => PREFILTER_AZURE_KEY.test(t),
   github_pat: (t) => t.includes('_') && PREFILTER_GITHUB_PAT.test(t),
   openai_key: (t) => t.includes('sk-'),
   anthropic_key: (t) => t.includes('sk-ant-'),
@@ -207,25 +228,31 @@ const REDACTION_PREFILTERS: Record<string, (text: string) => boolean> = {
   jwt: (t) =>t.includes('eyJ'),
   private_key_pem: (t) => t.includes('PRIVATE KEY'),
   stripe_key: (t) => t.includes('_live_') || t.includes('_test_') || t.includes('whsec_'),
+  square_token: (t) => t.includes('EAAA') || t.includes('sq0'),
   google_api_key: (t) => t.includes('AIza'),
   google_oauth_token: (t) => t.includes('ya29.'),
   google_oauth_secret: (t) => t.includes('GOCSPX-'),
   gitlab_token: (t) => PREFILTER_GITLAB.test(t),
   huggingface_token: (t) => t.includes('hf_'),
+  replicate_token: (t) => t.includes('r8_'),
   planetscale_token: (t) => t.includes('pscale_'),
   npm_token: (t) => t.includes('npm_'),
   docker_pat: (t) => t.includes('dckr_'),
   linear_key: (t) => t.includes('lin_api_'),
   notion_token: (t) => t.includes('ntn_') || t.includes('secret_'),
   sendgrid_key: (t) => t.includes('SG.'),
+  brevo_key: (t) => t.includes('sib-'),
   digitalocean_token: (t) => t.includes('_v1_'),
   shopify_token: (t) => t.includes('shp') && t.includes('_'),
   pypi_token: (t) => t.includes('pypi-AgE'),
+  rubygems_key: (t) => t.includes('rubygems_'),
   databricks_token: (t) => t.includes('dapi'),
   vault_token: (t) => t.includes('hvs.') || t.includes('hvb.'),
   nvidia_nim_key: (t) => t.includes('nvapi-'),
   runcrate_key: (t) => t.includes('rc_live_'),
   cloudflare_token: (t) => t.includes('cfk_') || t.includes('cfut_') || t.includes('cfat_'),
+  netlify_token: (t) => t.includes('nfp_') || t.includes('nfc_') || t.includes('nfo_'),
+  vercel_token: (t) => t.includes('vc') && t.includes('_'),
   tailscale_key: (t) => t.includes('tskey-'),
   groq_key: (t) => t.includes('gsk_'),
   xai_key: (t) => t.includes('xai-'),
@@ -236,6 +263,7 @@ const REDACTION_PREFILTERS: Record<string, (text: string) => boolean> = {
   postman_key: (t) => t.includes('PMAK-'),
   new_relic_key: (t) => t.includes('NRAK-'),
   figma_token: (t) => t.includes('figd_'),
+  airtable_token: (t) => t.includes('pat'),
   pulumi_token: (t) => t.includes('pul-'),
   doppler_token: (t) => t.includes('dp.'),
   heroku_key: (t) => t.includes('HRKU-AA'),
@@ -261,10 +289,10 @@ export const BUILTIN_REDACTION_PATTERNS: RedactionPattern[] = [
   // stops at a line end, a quote or a backslash, so in `JSON.stringify` text it
   // ends before an escaped `\n` or `\"` and leaves the rest of the payload and
   // its JSON intact, and at `<`, so it never re-redacts its own marker. The
-  // 4-char floor keeps a bare `Cookie: x` placeholder out. First in the list:
+  // 4-char floor keeps a bare `Cookie: a=b` placeholder out. First in the list:
   // the whole header value goes before a vendor pattern can split it with its
   // marker and leave a later cookie in the same header readable.
-  { name: 'cookie_header',   regex: new RegExp(`(?<=(?:\\b(?:set-)?cookie)${OPTIONAL_QUOTE}${BOUNDED_SPACE}[=:]${BOUNDED_SPACE}(?:\\[${BOUNDED_SPACE})?${OPTIONAL_QUOTE})(?![ \\t])${COOKIE_VALUE_CHAR}{4,}`, 'gi') },
+  { name: 'cookie_header',   regex: new RegExp(`(?<=(?:\\b(?:set-)?cookie)${OPTIONAL_QUOTE}${BOUNDED_SPACE}[=:]${BOUNDED_SPACE}(?:\\[${BOUNDED_SPACE})?${OPTIONAL_QUOTE})(?![ \\t])(?=${COOKIE_NAME}|${COOKIE_ID}|${COOKIE_ENV_VALUE})${COOKIE_VALUE_CHAR}{4,}`, 'gi') },
   // Its own pattern because `-b` is case-sensitive: curl's `-B` is `--use-ascii`.
   { name: 'curl_cookie',     regex: CURL_COOKIE_REGEX },
   // The password in a URL's userinfo: `postgres://app:hunter2@db/prod`,
@@ -295,6 +323,11 @@ export const BUILTIN_REDACTION_PATTERNS: RedactionPattern[] = [
   // `"SessionToken": "…"` in `aws sts` JSON. Real tokens run to hundreds of
   // base64 characters; the 100-char floor keeps short placeholders out.
   { name: 'aws_session_token', regex: new RegExp(`${awsKeyLookbehind(String.raw`\b(?:aws_session_token|SessionToken)`)}[A-Za-z0-9/+=]{100,}(?![A-Za-z0-9/+=_-]|[.][A-Za-z0-9])`, 'gi') },
+  // The key inside an Azure connection string: `AccountKey=…` for Storage and
+  // Cosmos DB (64 bytes in base64), `SharedAccessKey=…` for Service Bus, Event
+  // Hubs and IoT Hub (32 bytes). The account and endpoint around it stay readable
+  // (https://learn.microsoft.com/azure/storage/common/storage-configure-connection-string).
+  { name: 'azure_connection_key', regex: new RegExp(`${keyedLookbehind(String.raw`\b(?:AccountKey|SharedAccessKey)`)}(?:[A-Za-z0-9+/]{86}==|[A-Za-z0-9+/]{43}=)(?![A-Za-z0-9+/=])`, 'gi') },
   { name: 'github_pat',      regex: /\bgh[oprsu]_[A-Za-z0-9]{36}\b|\bgithub_pat_[A-Za-z0-9_]{82}\b/g },
   // openai_key, anthropic_key, slack_token, jwt and google_api_key end in a
   // class that includes `-`. A closing `\b` after a `-` needs a word character
@@ -320,6 +353,11 @@ export const BUILTIN_REDACTION_PATTERNS: RedactionPattern[] = [
   // API keys (`sk_`/`pk_`/`rk_`) and webhook signing secrets (`whsec_`, what
   // `stripe listen` prints and STRIPE_WEBHOOK_SECRET holds), which forge events.
   { name: 'stripe_key',      regex: /\b(?:(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{24,}|whsec_[A-Za-z0-9]{32,})\b/g },
+  // Square access tokens (`EAAA…`, older ones `sq0atp-…`) and OAuth application
+  // secrets (`sq0csp-…`, `sandbox-sq0csb-…`), with the lengths Gitleaks and
+  // TruffleHog use. `sq0idp-…` application IDs are public and stay. A `+`, `/` or
+  // `=` next to an `EAAA…` run means it is part of a longer base64 text.
+  { name: 'square_token',    regex: /(?<![+/])\bEAAA[A-Za-z0-9_-]{60}(?![\w+/=-])|\bsq0(?:atp-[A-Za-z0-9_-]{22}|cs[bp]-[A-Za-z0-9_-]{43})(?![\w-])/g },
   { name: 'google_api_key',  regex: /\bAIza[0-9A-Za-z_-]{35}(?!\w)/g },
   // Google OAuth 2.0 access tokens: `ya29.` + a base64url body, plus the
   // `ya29.c.` form the GCE metadata server hands out. `gcloud auth
@@ -339,6 +377,10 @@ export const BUILTIN_REDACTION_PATTERNS: RedactionPattern[] = [
   // (`glab`, `huggingface-cli`, `npm`, `docker login`), and env dumps.
   { name: 'gitlab_token',    regex: /\bgl(?:pat|dt|rtr?|cbt|jsrt|ptt|ft|imt|agent|wt|soat|ffct|hcat|oas)-[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*(?!\w)/g },
   { name: 'huggingface_token', regex: /\bhf_[A-Za-z0-9]{30,}\b/g },
+  // Replicate API tokens (`r8_`, 40 characters in all;
+  // https://replicate.com/docs/topics/security/api-tokens), which
+  // REPLICATE_API_TOKEN lines and `curl -H "Authorization: …"` commands print.
+  { name: 'replicate_token', regex: /\br8_[A-Za-z0-9_-]{37}(?![\w-])/g },
   // PlanetScale service tokens (`pscale_tkn_`), OAuth tokens (`pscale_oauth_`)
   // and database passwords (`pscale_pw_`), which `pscale … --service-token` and
   // `mysql -p…` commands take as an argument with no key name next to them. mysql
@@ -353,6 +395,10 @@ export const BUILTIN_REDACTION_PATTERNS: RedactionPattern[] = [
   // `secret_` words and short look-alikes out.
   { name: 'linear_key',      regex: /\blin_api_[A-Za-z0-9]{40}(?!\w)/g },
   { name: 'notion_token',    regex: /\b(?:ntn_[A-Za-z0-9]{46}|secret_[A-Za-z0-9]{43})(?!\w)/g },
+  // Brevo (formerly Sendinblue) API keys (`xkeysib-`) and SMTP keys
+  // (`xsmtpsib-`), both + 64 hex + `-` + 16 alphanumerics, which BREVO_API_KEY
+  // lines, mailer configs and `curl -H 'api-key: …'` commands print.
+  { name: 'brevo_key',       regex: /\bx(?:key|smtp)sib-[a-f0-9]{64}-[A-Za-z0-9]{16}(?!\w)/g },
   // SendGrid API keys (`SG.` + 22 + `.` + 43 base64url chars), DigitalOcean
   // personal access, OAuth and refresh tokens (`dop_v1_`/`doo_v1_`/`dor_v1_` +
   // 64 hex) and Shopify Admin API, app and shared-secret tokens (`shpat_`,
@@ -365,6 +411,9 @@ export const BUILTIN_REDACTION_PATTERNS: RedactionPattern[] = [
   // starts `AgE` (pypi.org and test.pypi.org alike), printed by `twine`,
   // `uv publish` and `~/.pypirc` dumps. Real tokens run past 150 characters.
   { name: 'pypi_token',      regex: /\bpypi-AgE[A-Za-z0-9_-]{50,}(?!\w)/g },
+  // RubyGems API keys (`rubygems_` + 48 hex, as rubygems.org generates them),
+  // which GEM_HOST_API_KEY lines and `~/.gem/credentials` dumps print.
+  { name: 'rubygems_key',    regex: /\brubygems_[a-f0-9]{48}(?!\w)/g },
   // Databricks personal access tokens (`dapi` + 32 hex, sometimes with a
   // `-<digit>` suffix) that DATABRICKS_TOKEN, `~/.databrickscfg` and
   // `databricks tokens create` print, and HashiCorp Vault service and batch
@@ -386,6 +435,17 @@ export const BUILTIN_REDACTION_PATTERNS: RedactionPattern[] = [
   // (https://developers.cloudflare.com/fundamentals/api/get-started/token-formats/),
   // which CLOUDFLARE_API_TOKEN lines and `curl` commands print.
   { name: 'cloudflare_token', regex: /\bcf(?:k|ut|at)_[A-Za-z0-9_-]{40,}(?!\w)/g },
+  // Netlify personal access, CLI and OAuth tokens (`nfp_`, `nfc_`, `nfo_` + 36
+  // characters; https://answers.netlify.com/t/change-to-the-netlify-authentication-token-format/106146),
+  // which NETLIFY_AUTH_TOKEN lines and `netlify deploy --auth …` commands print.
+  // The digit keeps out long snake_case names such as `nfc_…` kernel functions.
+  { name: 'netlify_token', regex: /\bnf[cop]_(?=[A-Za-z_]{0,35}\d)[A-Za-z0-9_]{36}(?!\w)/g },
+  // Vercel personal access, integration, app access, app refresh and AI Gateway
+  // tokens (`vcp_`, `vci_`, `vca_`, `vcr_`, `vck_`;
+  // https://vercel.com/changelog/new-token-formats-and-secret-scanning), which
+  // VERCEL_TOKEN lines and `vercel --token …` commands print. Vercel gives no
+  // length, so the floor is the 24 characters its tokens without a prefix have.
+  { name: 'vercel_token', regex: /\bvc[ipark]_[A-Za-z0-9]{24,}(?!\w)/g },
   // Tailscale keys: the type, an id and the secret, as in
   // `tskey-auth-<id>-<secret>`
   // (https://tailscale.com/docs/reference/key-prefixes), which `tailscale up
@@ -426,6 +486,9 @@ export const BUILTIN_REDACTION_PATTERNS: RedactionPattern[] = [
   // FIGMA_API_KEY lines, Figma MCP server configs and `X-Figma-Token`
   // headers print.
   { name: 'figma_token', regex: /\bfigd_[A-Za-z0-9_-]{40,}(?!\w)/g },
+  // Airtable personal access tokens (`pat` + 14 alphanumerics + `.` + 64 hex),
+  // which AIRTABLE_API_KEY lines and Airtable MCP server configs print.
+  { name: 'airtable_token', regex: /\bpat[A-Za-z0-9]{14}\.[a-f0-9]{64}(?!\w)/g },
   // Pulumi access tokens (`pul-` + 40 hex), which PULUMI_ACCESS_TOKEN lines,
   // `pulumi login` output and CI configs print. Doppler tokens, which
   // DOPPLER_TOKEN lines and `doppler configure` dumps print, in the formats
@@ -512,12 +575,21 @@ const CREDENTIAL_READER_COMMANDS: RegExp[] = [
   reader('aws', String.raw`\s${SEGMENT}\bcodeartifact${GAP}get-authorization-token\b`),
   reader('gcloud', String.raw`\s${SEGMENT}\bsecrets${GAP}versions${GAP}access\b`),
   reader('az', String.raw`\s${SEGMENT}\bkeyvault${GAP}secret${GAP}show\b`),
+  // Access keys of storage, Cosmos DB, Redis, Service Bus, … accounts, and the
+  // admin password of a container registry.
+  reader('az', String.raw`\s${SEGMENT}(?<![\w-])(?:keys${GAP}list|list-keys|show-connection-string|acr${GAP}credential${GAP}show)(?![\w-])`),
   reader('op', String.raw`${OPTIONS}${GAP}read\b`),
+  // Without `--reveal` a password field prints as a placeholder.
+  reader('op', String.raw`${OPTIONS}${GAP}item${GAP}get\b(?=${SEGMENT}\s--reveal\b)`),
   reader('bw', String.raw`${OPTIONS}${GAP}get${GAP}(?:item|notes|password|totp)\b`),
   reader('doppler', String.raw`${OPTIONS}${GAP}secrets${GAP}(?:get\b|download\b(?=${SEGMENT}--no-file\b))`),
   reader('secret-tool', String.raw`${GAP}lookup\b`),
   reader('vault', String.raw`${OPTIONS}${GAP}(?:read|kv${OPTIONS}${GAP}get)\b`),
   reader('(?:kubectl|oc)', String.raw`\s${SEGMENT}\bget\s${SEGMENT}(?<![\w-])secrets?(?![\w-])`),
+  // `config view` prints REDACTED for keys and tokens unless `--raw` is given.
+  reader('(?:kubectl|oc)', String.raw`${OPTIONS}${GAP}config${GAP}view\b(?=${SEGMENT}\s--raw\b)`),
+  reader('sops', String.raw`(?:\s${SEGMENT})?\s(?:decrypt|--decrypt|-d)(?![\w-])`),
+  reader('ansible-vault', String.raw`${GAP}view\b`),
   reader('(?:go|l)?pass', String.raw`${GAP}show\b`),
   // `git credential fill` and a helper's own `get`, such as `git credential-osxkeychain get`.
   reader('git', String.raw`${OPTIONS}${GAP}credential(?:${GAP}fill|-[\w-]+${GAP}get)\b`),

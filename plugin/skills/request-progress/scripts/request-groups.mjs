@@ -1425,6 +1425,8 @@ var init_SettingsDefaultsManager = __esm({
         CLAUDE_MEM_OBSERVER_MAX_CONVERSATION_CHARS: "100000",
         CLAUDE_MEM_OBSERVER_THINKING: "disabled",
         // Observer thinking param: 'disabled' (shipped) | 'adaptive' | 'enabled[:budget]' | 'omit' — an always-thinking gateway upstream rejects 'disabled' with 400/1210 (#4732)
+        CLAUDE_MEM_OBSERVER_EFFORT: "",
+        // Effort the Claude observer sends: low | medium | high | xhigh | max. '' sends none, because some models reject the field (#8040, #2357)
         CLAUDE_MEM_OBSERVER_CONTEXT_WINDOW: "",
         // Observer model context window in tokens; '' = resolve it (OpenRouter catalogue, Gemini/Claude maps). Lowers the budget above to half the window (#3625)
         CLAUDE_MEM_OBSERVER_MAX_OUTPUT_TOKENS: "4096",
@@ -1599,7 +1601,7 @@ var init_SettingsDefaultsManager = __esm({
         CLAUDE_MEM_WORK_VIEW_SHARED_STATE: "",
         // Off until explicitly configured. A pinned 'false' remains an opt-out.
         CLAUDE_MEM_WORK_VIEW_COPY_PROVIDER: "",
-        // '' uses OpenRouter only when it is the primary provider; openrouter/openai-compatible explicitly select that provider; off disables generated My Work copy
+        // '' uses OpenRouter only when it is the primary provider; claude/openrouter/openai-compatible explicitly select that provider; off disables generated My Work copy
         CLAUDE_MEM_WORK_VIEW_COPY_MODEL: "",
         // Optional model override for generated My Work copy; empty uses the selected provider's configured model
         CLAUDE_MEM_WORK_VIEW_DECISIONS_PROVIDER: "",
@@ -1614,6 +1616,8 @@ var init_SettingsDefaultsManager = __esm({
         // Which agent runs the My Work refresh: '' follows CLAUDE_MEM_PROVIDER and stays on one agent; claude-code/codex/gemini/opencode pick one; off runs none; all falls through every logged-in agent (#5189)
         CLAUDE_MEM_WORK_VIEW_CLAUDE_MODEL: "",
         // #5164 — model for every My Work refresh step on Claude Code (an alias like 'haiku'); empty keeps haiku/sonnet per step
+        CLAUDE_MEM_WORK_VIEW_CLAUDE_EFFORT: "",
+        // #8040 — effort for My Work refresh steps on Claude Code and its card summaries; empty sends none, except 'low' for summaries on explicit Opus/Sonnet 5.5 and 5.6 model IDs
         CLAUDE_MEM_WORK_VIEW_CODEX_MODEL: "",
         // #5164 — same for Codex; empty keeps the per-step table
         CLAUDE_MEM_WORK_VIEW_GEMINI_MODEL: "",
@@ -2447,20 +2451,24 @@ var init_redaction = __esm({
       google_oauth_secret: (t) => t.includes("GOCSPX-"),
       gitlab_token: (t) => PREFILTER_GITLAB.test(t),
       huggingface_token: (t) => t.includes("hf_"),
+      replicate_token: (t) => t.includes("r8_"),
       planetscale_token: (t) => t.includes("pscale_"),
       npm_token: (t) => t.includes("npm_"),
       docker_pat: (t) => t.includes("dckr_"),
       linear_key: (t) => t.includes("lin_api_"),
       notion_token: (t) => t.includes("ntn_") || t.includes("secret_"),
       sendgrid_key: (t) => t.includes("SG."),
+      brevo_key: (t) => t.includes("sib-"),
       digitalocean_token: (t) => t.includes("_v1_"),
       shopify_token: (t) => t.includes("shp") && t.includes("_"),
       pypi_token: (t) => t.includes("pypi-AgE"),
+      rubygems_key: (t) => t.includes("rubygems_"),
       databricks_token: (t) => t.includes("dapi"),
       vault_token: (t) => t.includes("hvs.") || t.includes("hvb."),
       nvidia_nim_key: (t) => t.includes("nvapi-"),
       runcrate_key: (t) => t.includes("rc_live_"),
       cloudflare_token: (t) => t.includes("cfk_") || t.includes("cfut_") || t.includes("cfat_"),
+      netlify_token: (t) => t.includes("nfp_") || t.includes("nfc_") || t.includes("nfo_"),
       tailscale_key: (t) => t.includes("tskey-"),
       groq_key: (t) => t.includes("gsk_"),
       xai_key: (t) => t.includes("xai-"),
@@ -2471,6 +2479,7 @@ var init_redaction = __esm({
       postman_key: (t) => t.includes("PMAK-"),
       new_relic_key: (t) => t.includes("NRAK-"),
       figma_token: (t) => t.includes("figd_"),
+      airtable_token: (t) => t.includes("pat"),
       pulumi_token: (t) => t.includes("pul-"),
       doppler_token: (t) => t.includes("dp."),
       heroku_key: (t) => t.includes("HRKU-AA"),
@@ -2573,6 +2582,10 @@ var init_redaction = __esm({
       // (`glab`, `huggingface-cli`, `npm`, `docker login`), and env dumps.
       { name: "gitlab_token", regex: /\bgl(?:pat|dt|rtr?|cbt|jsrt|ptt|ft|imt|agent|wt|soat|ffct|hcat|oas)-[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*(?!\w)/g },
       { name: "huggingface_token", regex: /\bhf_[A-Za-z0-9]{30,}\b/g },
+      // Replicate API tokens (`r8_`, 40 characters in all;
+      // https://replicate.com/docs/topics/security/api-tokens), which
+      // REPLICATE_API_TOKEN lines and `curl -H "Authorization: …"` commands print.
+      { name: "replicate_token", regex: /\br8_[A-Za-z0-9_-]{37}(?![\w-])/g },
       // PlanetScale service tokens (`pscale_tkn_`), OAuth tokens (`pscale_oauth_`)
       // and database passwords (`pscale_pw_`), which `pscale … --service-token` and
       // `mysql -p…` commands take as an argument with no key name next to them. mysql
@@ -2587,6 +2600,10 @@ var init_redaction = __esm({
       // `secret_` words and short look-alikes out.
       { name: "linear_key", regex: /\blin_api_[A-Za-z0-9]{40}(?!\w)/g },
       { name: "notion_token", regex: /\b(?:ntn_[A-Za-z0-9]{46}|secret_[A-Za-z0-9]{43})(?!\w)/g },
+      // Brevo (formerly Sendinblue) API keys (`xkeysib-`) and SMTP keys
+      // (`xsmtpsib-`), both + 64 hex + `-` + 16 alphanumerics, which BREVO_API_KEY
+      // lines, mailer configs and `curl -H 'api-key: …'` commands print.
+      { name: "brevo_key", regex: /\bx(?:key|smtp)sib-[a-f0-9]{64}-[A-Za-z0-9]{16}(?!\w)/g },
       // SendGrid API keys (`SG.` + 22 + `.` + 43 base64url chars), DigitalOcean
       // personal access, OAuth and refresh tokens (`dop_v1_`/`doo_v1_`/`dor_v1_` +
       // 64 hex) and Shopify Admin API, app and shared-secret tokens (`shpat_`,
@@ -2599,6 +2616,9 @@ var init_redaction = __esm({
       // starts `AgE` (pypi.org and test.pypi.org alike), printed by `twine`,
       // `uv publish` and `~/.pypirc` dumps. Real tokens run past 150 characters.
       { name: "pypi_token", regex: /\bpypi-AgE[A-Za-z0-9_-]{50,}(?!\w)/g },
+      // RubyGems API keys (`rubygems_` + 48 hex, as rubygems.org generates them),
+      // which GEM_HOST_API_KEY lines and `~/.gem/credentials` dumps print.
+      { name: "rubygems_key", regex: /\brubygems_[a-f0-9]{48}(?!\w)/g },
       // Databricks personal access tokens (`dapi` + 32 hex, sometimes with a
       // `-<digit>` suffix) that DATABRICKS_TOKEN, `~/.databrickscfg` and
       // `databricks tokens create` print, and HashiCorp Vault service and batch
@@ -2620,6 +2640,11 @@ var init_redaction = __esm({
       // (https://developers.cloudflare.com/fundamentals/api/get-started/token-formats/),
       // which CLOUDFLARE_API_TOKEN lines and `curl` commands print.
       { name: "cloudflare_token", regex: /\bcf(?:k|ut|at)_[A-Za-z0-9_-]{40,}(?!\w)/g },
+      // Netlify personal access, CLI and OAuth tokens (`nfp_`, `nfc_`, `nfo_` + 36
+      // characters; https://answers.netlify.com/t/change-to-the-netlify-authentication-token-format/106146),
+      // which NETLIFY_AUTH_TOKEN lines and `netlify deploy --auth …` commands print.
+      // The digit keeps out long snake_case names such as `nfc_…` kernel functions.
+      { name: "netlify_token", regex: /\bnf[cop]_(?=[A-Za-z_]{0,35}\d)[A-Za-z0-9_]{36}(?!\w)/g },
       // Tailscale keys: the type, an id and the secret, as in
       // `tskey-auth-<id>-<secret>`
       // (https://tailscale.com/docs/reference/key-prefixes), which `tailscale up
@@ -2660,6 +2685,9 @@ var init_redaction = __esm({
       // FIGMA_API_KEY lines, Figma MCP server configs and `X-Figma-Token`
       // headers print.
       { name: "figma_token", regex: /\bfigd_[A-Za-z0-9_-]{40,}(?!\w)/g },
+      // Airtable personal access tokens (`pat` + 14 alphanumerics + `.` + 64 hex),
+      // which AIRTABLE_API_KEY lines and Airtable MCP server configs print.
+      { name: "airtable_token", regex: /\bpat[A-Za-z0-9]{14}\.[a-f0-9]{64}(?!\w)/g },
       // Pulumi access tokens (`pul-` + 40 hex), which PULUMI_ACCESS_TOKEN lines,
       // `pulumi login` output and CI configs print. Doppler tokens, which
       // DOPPLER_TOKEN lines and `doppler configure` dumps print, in the formats
@@ -4389,6 +4417,11 @@ function deriveSessionProjects(database, sessions) {
     const chunk = needIds.slice(index, index + 500);
     for (const row of safeAll(database, `SELECT session_db_id, MAX(id) AS head FROM tool_uses WHERE session_db_id IN (${chunk.map(() => "?").join(",")}) GROUP BY session_db_id`, chunk) ?? []) heads.set(row.session_db_id, row.head);
   }
+  let derivedCache = derivedCaches.get(database);
+  if (!derivedCache) {
+    derivedCache = /* @__PURE__ */ new Map();
+    derivedCaches.set(database, derivedCache);
+  }
   for (const id of needIds) {
     const head = heads.get(id) ?? 0;
     const cached2 = derivedCache.get(id);
@@ -4408,7 +4441,7 @@ function withDerivedProjects(database, sessions) {
   if (!derived2.size) return sessions;
   return sessions.map((session) => derived2.has(session.id) ? { ...session, project: derived2.get(session.id), storedProject: session.project } : session);
 }
-var NO_PROJECT, realpathOrSelf4, TEMP_FOLDERS, HOME, TEMP_PROJECT_NAMES, pathKey, CODEX_SCRATCH, PATH_START, AGENT_HOMES, isAgentHome, isAbsoluteOn, checkoutForPath, derivedCache, TOOL_SAMPLE;
+var NO_PROJECT, realpathOrSelf4, TEMP_FOLDERS, HOME, TEMP_PROJECT_NAMES, pathKey, CODEX_SCRATCH, PATH_START, AGENT_HOMES, isAgentHome, isAbsoluteOn, checkoutForPath, derivedCaches, TOOL_SAMPLE;
 var init_session_project = __esm({
   "src/services/work-view/session-project.mjs"() {
     "use strict";
@@ -4435,7 +4468,7 @@ var init_session_project = __esm({
       while (current !== dirname5(current) && !existsSync11(current)) current = dirname5(current);
       return repoRootOf(current, repoRootCache);
     };
-    derivedCache = /* @__PURE__ */ new Map();
+    derivedCaches = /* @__PURE__ */ new WeakMap();
     TOOL_SAMPLE = 400;
   }
 });
@@ -6216,7 +6249,7 @@ __export(request_judge_exports, {
 import { readFileSync as readFileSync9 } from "node:fs";
 import { join as join10 } from "node:path";
 function packageVersion() {
-  if (true) return "17.20.2";
+  if (true) return "17.20.5";
   try {
     return JSON.parse(readFileSync9(new URL("../../../package.json", import.meta.url), "utf8")).version || "0.0.0-dev";
   } catch {

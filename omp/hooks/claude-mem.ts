@@ -223,7 +223,9 @@ function defaultWorkerPort(): number {
 function resolveWorkerBase(settings: Record<string, unknown>): string {
   const defaultPort = String(defaultWorkerPort());
   const port = setting(settings, "CLAUDE_MEM_WORKER_PORT", defaultPort);
-  const host = setting(settings, "CLAUDE_MEM_WORKER_HOST", "127.0.0.1");
+  const bindHost = setting(settings, "CLAUDE_MEM_WORKER_HOST", "127.0.0.1");
+  // A worker bound to every address is reached over loopback, in the same address family.
+  const host = bindHost === "0.0.0.0" ? "127.0.0.1" : bindHost === "::" ? "::1" : bindHost;
   const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
   return `http://${urlHost}:${port}`;
 }
@@ -595,6 +597,20 @@ function lastMessageText(messages: unknown[], role: string): string {
   return "";
 }
 
+/**
+ * Port of the worker's bypassProxyForLoopback (src/shared/loopback-proxy-bypass.ts). Keep the two
+ * in step. OMP runs on Bun, whose fetch sends http://127.0.0.1 through HTTP_PROXY too, so the hook
+ * asked the proxy for the worker.
+ */
+function bypassProxyForLoopback(): void {
+  const { env } = process;
+  if (!["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"].some(name => env[name])) return;
+  const name = env.no_proxy ? "no_proxy" : "NO_PROXY";
+  const listed = (env[name] ?? "").split(/[\s,]+/).filter(Boolean);
+  if (listed.includes("*")) return;
+  env[name] = [...new Set([...listed, "127.0.0.1", "localhost", "::1"])].join(",");
+}
+
 /** One bounded request against the active runtime; a timeout or HTTP error rejects. */
 async function request(rt: RuntimeTarget, path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
@@ -805,6 +821,8 @@ function finalize(target: OmpSession | undefined, assistantMessage: string): voi
 // ---------------------------------------------------------------------------
 
 export default function claudeMemBridge(pi: ExtensionAPI): void {
+  bypassProxyForLoopback();
+
   // session_start: mint the per-session contentSessionId. Init is deferred to
   // before_agent_start so we can capture the real user prompt (the worker records
   // and privacy-filters on it).

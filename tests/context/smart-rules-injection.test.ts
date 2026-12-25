@@ -7,6 +7,7 @@ import {
   selectStandingRules,
   SessionRuleStore,
 } from '../../src/services/context/RulesContextRenderer.js';
+import { ruleFiles } from '../../src/services/context/RuleFileMatcher.js';
 import { fitRuleSection } from '../../src/services/context/RuleSection.js';
 import { renderContextFromRows } from '../../src/services/context/ContextBuilder.js';
 import { loadContextConfig } from '../../src/services/context/ContextConfigLoader.js';
@@ -241,6 +242,15 @@ describe('checkout and file selection', () => {
     expect(selectStandingRules([ui, docs], options)).toEqual([]);
     expect(ids('修改src/ui/card.tsx并测试')).toEqual(['ui']);
     expect(ids("修改'src/ui/my card.tsx'并测试")).toEqual(['ui']);
+    // Japanese, Korean, Thai and Chinese attach the next word to the path.
+    for (const prompt of ['src/ui/card.tsxを修正して', 'src/ui/card.tsx를 수정해줘', 'แก้src/ui/card.tsxให้', 'src/ui/card.tsx并测试',
+      'ファイルsrc/ui/card.tsx:12を修正', 'src/ui/カード.tsxを修正', 'README.mdとsrc/ui/card.tsxを修正',
+      'ファイルsrc/ui/カード.tsxを修正']) {
+      expect(ids(prompt), prompt).toEqual(['ui']);
+    }
+    expect(ids('src/日本/ui/card.tsx')).toEqual([]);
+    // The end of a real file name is not a path of its own.
+    expect(ruleFiles('src/ui/日本card.tsx', options)).toEqual(['src/ui/日本card.tsx']);
     expect(ids('edit `src/ui/nav/item.tsx` and "docs/user guide.md"').sort()).toEqual(['docs', 'ui']);
     expect(ids("I'm updating src/ui/card.tsx and I'll add tests.")).toEqual(['ui']);
     expect(ids("Don't skip 'docs/user guide.md' when it's ready.")).toEqual(['docs']);
@@ -282,6 +292,24 @@ describe('checkout and file selection', () => {
   it('treats a period after a bracketed filename as punctuation', () => {
     const readme = makeRule({ ...ui, when: 'files: README.md' });
     expect(selectMatchingRules([readme], 'edit [README.md].', options)).toEqual([readme]);
+  });
+
+  it('reads a bare path in Markdown bold or italics', () => {
+    for (const prompt of [
+      'Change **src/ui/card.tsx** please', 'edit *src/ui/card.tsx*', '**Change src/ui/card.tsx** please',
+      '- **src/ui/card.tsx**: rename it', '- **src/ui/card.tsx:** rename it', '**src/ui/card.tsx:12**',
+      '**./src/ui/card.tsx**', '*./src/ui/card.tsx*', '**@src/ui/card.tsx**', '**src/ui/card.tsx is broken**',
+      `**${options.repoRoot}/src/ui/card.tsx**`, '**Change src/ui/card.tsx.**',
+      '*Change src/ui/card.tsx* please', '*src/ui/card.tsx is broken*, fix it', '(*see src/ui/card.tsx*)',
+      '**Change *src/ui/card.tsx* now**', '**Two lines:\nsrc/ui/card.tsx**', 'Move src/* here, then *fix src/ui/card.tsx*.',
+      '>**src/ui/card.tsx** is broken', '> *Change\n> src/ui/card.tsx* please',
+    ]) expect(ids(prompt), prompt).toEqual(['ui']);
+    expect(ruleFiles('fix **.github/ci.yml**', options)).toEqual(['.github/ci.yml']);
+  });
+
+  it('keeps the asterisks of a glob typed in the prompt', () => {
+    const globs = ['src/ui/*', 'src/**/*.ts', '**/card.tsx', '**/ui/**', 'src/ui/card*', 'src/ui/card.tsx*', '*.test*', '*card.tsx'];
+    expect(ruleFiles(`search ${globs.join(' ')}`, options)).toEqual(globs);
   });
 
   it('drops a line range or a GitHub line anchor after the path', () => {
