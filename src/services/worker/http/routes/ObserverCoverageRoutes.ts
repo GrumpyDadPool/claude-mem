@@ -8,6 +8,7 @@ import { USER_SETTINGS_PATH } from '../../../../shared/paths.js';
 import { logger } from '../../../../utils/logger.js';
 import {
   buildRecoveryManifest,
+  coverageSessionKey,
   HARD_CAP_RECOVERY_MAX_PAID_SENDS,
   inspectSessionObserverCoverage,
   summarizeObserverGaps,
@@ -72,17 +73,20 @@ export class ObserverCoverageRoutes extends BaseRouteHandler {
     }
   }
 
-  protected collectInFlightToolUseIds(): Set<string> {
-    const ids = new Set<string>();
-    if (!this.sessionManager) return ids;
+  protected collectInFlightToolUseIds(): Map<string, Set<string>> {
+    const bySession = new Map<string, Set<string>>();
+    if (!this.sessionManager) return bySession;
     const buffer = this.sessionManager.getMessageBuffer();
     for (const session of this.sessionManager.getActiveSessions()) {
       if (!session.claimedMessageIds?.length) continue;
+      const key = coverageSessionKey(session.platformSource, session.contentSessionId);
+      const ids = bySession.get(key) ?? new Set<string>();
       for (const msg of buffer.getMessagesByIds(session.sessionDbId, session.claimedMessageIds)) {
         if (msg.toolUseId) ids.add(msg.toolUseId);
       }
+      if (ids.size) bySession.set(key, ids);
     }
-    return ids;
+    return bySession;
   }
 
   private handleGetGaps(req: Request, res: Response): void {
@@ -102,6 +106,8 @@ export class ObserverCoverageRoutes extends BaseRouteHandler {
         const report = inspectSessionObserverCoverage(store.db, settings, {
           platformSource: q.platformSource ?? 'claude-code',
           contentSessionId: q.sessionId,
+          ...(q.project ? { project: q.project } : {}),
+          ...(q.sinceEpochMs !== undefined ? { sinceEpochMs: q.sinceEpochMs } : {}),
           ...(q.fromPrompt !== undefined ? { fromPrompt: q.fromPrompt } : {}),
           ...(q.toPrompt !== undefined ? { toPrompt: q.toPrompt } : {}),
           ...(q.limit !== undefined ? { limit: q.limit } : {}),
