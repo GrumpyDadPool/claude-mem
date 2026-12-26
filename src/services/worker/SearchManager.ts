@@ -9,7 +9,7 @@ import { SessionStore } from '../sqlite/SessionStore.js';
 import { slowContextReadFields, type ContextReadWorkerClient } from '../context/ContextReadWorkerClient.js';
 import type { VectorSearchSource } from './search/strategies/VectorSearchStrategy.js';
 import type { ReplayEmbeddings } from '../vector/EmbeddingService.js';
-import { FormattingService, branchTag, tableCellText } from './FormattingService.js';
+import { FormattingService, branchTag, singleLineTitle, tableCellText } from './FormattingService.js';
 import { TimelineService } from './TimelineService.js';
 import type { TimelineItem } from './TimelineService.js';
 import type { ObservationSearchResult, SessionSummarySearchResult, UserPromptSearchResult } from '../sqlite/types.js';
@@ -46,6 +46,23 @@ import { paths } from '../../shared/paths.js';
  * (`progressive-search.ts`); the direct route keeps a wider but finite window.
  */
 const TIMELINE_MAX_DEPTH = 50;
+
+/** The saved fields in full: no other tool opens a summary, so text cut here could not be read. */
+function summaryAnchorDetails(summary: SessionSummarySearchResult): string[] {
+  const lines: string[] = [];
+  for (const [label, value] of [
+    ['Investigated', summary.investigated],
+    ['Learned', summary.learned],
+    ['Completed', summary.completed],
+    ['Next steps', summary.next_steps],
+    ['Notes', summary.notes],
+  ] as const) {
+    const text = value?.trim();
+    if (!text) continue;
+    lines.push(`> ${label}: ${singleLineTitle(text)}`);
+  }
+  return lines;
+}
 
 /**
  * Telemetry envelope for search_performed (see docs/public/telemetry.mdx).
@@ -201,6 +218,7 @@ export class SearchManager {
           const marker = isAnchor ? ' <- **ANCHOR**' : '';
 
           lines.push(`**🎯 #S${sess.id}** ${title}${branchTag(sess.branch)} (${formatDateTime(item.epoch)})${marker}`);
+          if (isAnchor) lines.push(...summaryAnchorDetails(sess));
           lines.push('');
         } else if (item.type === 'prompt') {
           if (tableOpen) {
