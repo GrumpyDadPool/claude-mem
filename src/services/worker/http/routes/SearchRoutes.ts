@@ -239,6 +239,7 @@ const semanticContextSchema = z.object({
   // it on its own clock (a remote CLAUDE_MEM_WORKER_URL may have clock skew). The
   // hook never waits longer than its session-init ceiling, so a larger value is invalid.
   budgetMs: z.number().int().nonnegative().max(HOOK_TIMEOUTS.SESSION_INIT_REQUEST_MAX).optional(),
+  includeScores: z.boolean().optional(),
 }).passthrough();
 
 // A remote checkout root is a lexical anchor for files only. Never use it
@@ -642,9 +643,21 @@ export class SearchRoutes extends BaseRouteHandler {
 
   private handleDumbSearch = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     this.progressiveSearch ??= new ProgressiveMemorySearch(this.searchManager, this.searchManager.getSessionStore());
-    const { projects, ...input } = req.body ?? {};
+    const { projects, cwd, ...input } = req.body ?? {};
+    // A host that cannot run the project resolver itself (the wire gateway's
+    // hidden memory_search) sends its agent's folder instead: search the keys
+    // that checkout reads, as /api/context/inject does for a cwd. Resolving it
+    // runs `git` there, so another browser page must not choose it.
+    let scope = projects;
+    if (scope === undefined && input.project === undefined && typeof cwd === 'string' && cwd.trim()) {
+      if (isForeignBrowserRead(req)) {
+        res.status(403).json({ error: 'Searching by folder from another browser page is not allowed.' });
+        return;
+      }
+      scope = this.contextReader ? await this.contextReader.projectsForCwd(cwd) : getProjectContext(cwd).allProjects;
+    }
     try {
-      res.json(progressiveSearchToolResult(await this.progressiveSearch.run(input as ProgressiveSearchInput, projects)));
+      res.json(progressiveSearchToolResult(await this.progressiveSearch.run(input as ProgressiveSearchInput, scope)));
     } catch (error) {
       logger.warn('HTTP', 'Progressive memory search failed', { projectCount: Array.isArray(projects) ? projects.length : projects ? 1 : 0 }, error instanceof Error ? error : new Error(String(error)));
       res.json(progressiveSearchToolError(error));
@@ -960,7 +973,7 @@ export class SearchRoutes extends BaseRouteHandler {
       try {
         const keys = contextCacheKeys(projects, platformSource, forHuman, hostCwd || undefined, branchHead, projectMode);
         if (showLastMessage || reserveChars > 0 || standingRules || compactedThread) {
-          await this.contextCache.warmVariant(keys, rendered.readKeys);
+          await this.contextCache.warmVariant(keys, rendered.readKeys, renderSequenceAtStart);
         } else {
           await this.contextCache.recordLiveRender(
             keys,
@@ -1161,9 +1174,11 @@ export class SearchRoutes extends BaseRouteHandler {
     let projects = SearchRoutes.parseProjectsParam(req.body?.projects ?? req.query.projects);
     const limit = Math.min(Math.max(parseInt(String(req.body?.limit || req.query.limit || '5'), 10) || 5, 1), SEMANTIC_CONTEXT_MAX_LIMIT);
     const platformSource = this.getOptionalPlatformSourceFromRequest(req);
+    const includeScores = req.body?.includeScores === true;
+    const emptyReply = includeScores ? { context: '', count: 0, hits: [] as unknown[] } : { context: '', count: 0 };
 
     if (!query || query.length < SEMANTIC_CONTEXT_MIN_QUERY_CHARS) {
-      res.json({ context: '', count: 0 });
+      res.json(emptyReply);
       return;
     }
 
@@ -1173,7 +1188,7 @@ export class SearchRoutes extends BaseRouteHandler {
       const excludedProjects = process.env.CLAUDE_MEM_EXCLUDED_PROJECTS
         ?? this.getCachedSettings().CLAUDE_MEM_EXCLUDED_PROJECTS;
       if (isProjectExcluded(hostCwd, excludedProjects)) {
-        res.json({ context: '', count: 0 });
+        res.json(emptyReply);
         return;
       }
       if (!project && projects.length === 0) {
@@ -1226,6 +1241,7 @@ export class SearchRoutes extends BaseRouteHandler {
         ...observationFilters,
         limit: String(candidateLimit),
         format: 'json',
+        ...(includeScores ? { includeScores: true } : {}),
       }, undefined, {
         recencyWindow: true,
         ...(req.body.budgetMs === undefined ? {} : {
@@ -1311,7 +1327,7 @@ export class SearchRoutes extends BaseRouteHandler {
     }
 
     if (!observations.length) {
-      res.json({ context: '', count: 0 });
+      res.json(emptyReply);
       return;
     }
 
@@ -1326,6 +1342,20 @@ export class SearchRoutes extends BaseRouteHandler {
     }
     const matches = observations.slice(0, limit);
     const count = useSessionCap ? matches.length : observations.length;
+    const scoreHits = includeScores
+      ? matches.map(obs => {
+        const scored = obs as ObservationSearchResult & {
+          semanticDistance?: number | null;
+          matchedBy?: 'meaning' | 'keyword' | 'both';
+        };
+        return {
+          id: obs.id,
+          type: obs.type,
+          semanticDistance: scored.semanticDistance ?? null,
+          matchedBy: scored.matchedBy ?? 'keyword',
+        };
+      })
+      : undefined;
     const format = SearchRoutes.firstString(req.body?.format) ?? SearchRoutes.firstString(req.query.format);
     if (format === 'index') {
       // Progressive disclosure: one line per match, expanded on demand. Costs a
@@ -1339,7 +1369,7 @@ export class SearchRoutes extends BaseRouteHandler {
         lines.push(`- #${obs.id} ${indexTitle || 'Observation'}${indexSubtitle ? ` — ${indexSubtitle}` : ''} (${date})`);
       }
       lines.push('', 'For relevant hits, inspect timeline around the matching IDs, then call get_observations only for selected details.');
-      res.json({ context: lines.join('\n'), count });
+      res.json({ context: lines.join('\n'), count, ...(scoreHits !== undefined ? { hits: scoreHits } : {}) });
       return;
     }
 
@@ -1349,7 +1379,7 @@ export class SearchRoutes extends BaseRouteHandler {
       date: obs.created_at?.slice(0, 10) || '',
     })));
 
-    res.json({ context, count });
+    res.json({ context, count, ...(scoreHits !== undefined ? { hits: scoreHits } : {}) });
   });
 
   /** Drex for per-prompt retrieval when CLAUDE_MEM_SEMANTIC_INJECT_RETRIEVAL is `drex` and a key is set, else null: search. */

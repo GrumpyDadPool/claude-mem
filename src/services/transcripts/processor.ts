@@ -7,8 +7,9 @@ import { logger } from '../../utils/logger.js';
 import { getProjectContext } from '../../utils/project-name.js';
 import { writeAgentsMd } from '../../utils/agents-md-utils.js';
 import { getValueByPath, resolveFieldSpec, resolveFields, matchesRule, recordTimeEpochMs } from './field-utils.js';
-import { expandHomePath, shouldSuppressNativeCodexAgentsContext } from './config.js';
+import { CODEX_SUBAGENT_SOURCE, expandHomePath, shouldSuppressNativeCodexAgentsContext } from './config.js';
 import type { TranscriptSchema, WatchTarget, SchemaEvent } from './types.js';
+import type { PendingToolCall as PendingTool } from './state.js';
 import { normalizePlatformSource } from '../../shared/platform-source.js';
 import { projectsQueryString, projectsQueryValues } from '../../shared/project-list.js';
 import { spoolHookEvent } from '../../cli/spool-hook-event.js';
@@ -35,9 +36,18 @@ export function resolveWatchAgentId(watch: WatchTarget): string | undefined {
  */
 export type TranscriptObservationTransport = 'in-process' | 'spool';
 
-interface PendingTool {
-  toolName: string;
-  toolInput?: unknown;
+interface SubagentMarker {
+  agentType?: string;
+}
+
+// Codex stores the role on thread_spawn or the session header. Older rollouts
+// use agent_type. An unnamed child is still a confirmed thread_spawn.
+function codexSubagentType(entry: unknown, spawn: unknown): string {
+  for (const source of [spawn, getValueByPath(entry, 'payload')]) {
+    const role = getValueByPath(source, 'agent_role') ?? getValueByPath(source, 'agent_type');
+    if (typeof role === 'string' && role.trim() && role.length <= 128) return role.trim();
+  }
+  return 'thread_spawn';
 }
 
 interface SessionState {
@@ -47,8 +57,9 @@ interface SessionState {
   project?: string;
   lastUserMessage?: string;
   lastAssistantMessage?: string;
+  codexTurnId?: string;
   pendingTools?: Map<string, PendingTool>;
-  isSubagent?: boolean;
+  subagent?: SubagentMarker;
 }
 
 /**
@@ -65,7 +76,7 @@ export interface TranscriptFileContext {
   isCurrent?: () => boolean;
   cwd?: string;
   /** Outstanding tool calls by session key, then tool id: the file's newest MAX_PENDING_TOOLS_PER_FILE. */
-  pendingTools?: Record<string, Record<string, { toolName: string; toolInput?: unknown }>>;
+  pendingTools?: Record<string, Record<string, PendingTool>>;
   /** Real host identity from the header, including non-UUID session IDs. */
   sessionId?: string;
   codexForkStarted?: boolean;
@@ -150,11 +161,11 @@ export class TranscriptEventProcessor {
 
   private pendingToolOwners = new WeakMap<PendingTool, TranscriptFileContext>();
   /**
-   * Session keys of confirmed subagent rollouts. Codex ends a session per
+   * Markers of confirmed subagent rollouts. Codex ends a session per
    * turn but marks the rollout only on its first line, so the marker has to
    * outlive the turn state session_end drops. Oldest forgotten first.
    */
-  private subagentSessionKeys = new Set<string>();
+  private subagentSessions = new Map<string, SubagentMarker>();
 
   /** A replaced transcript lends neither its outstanding tools nor its directory to the new file. */
   resetFileContext(file: TranscriptFileContext): void {
@@ -257,7 +268,7 @@ export class TranscriptEventProcessor {
     session = {
       sessionId,
       platformSource: normalizePlatformSource(watch.name),
-      ...(this.subagentSessionKeys.has(key) ? { isSubagent: true } : {}),
+      subagent: this.subagentSessions.get(key),
     };
     this.sessions.set(key, session);
     this.enforceSessionCap(key);
@@ -278,12 +289,12 @@ export class TranscriptEventProcessor {
     }
   }
 
-  private rememberSubagentSession(key: string): void {
-    this.subagentSessionKeys.delete(key);
-    this.subagentSessionKeys.add(key);
-    if (this.subagentSessionKeys.size > MAX_REMEMBERED_SUBAGENT_SESSIONS) {
-      const oldest = this.subagentSessionKeys.values().next().value;
-      if (oldest !== undefined) this.subagentSessionKeys.delete(oldest);
+  private rememberSubagentSession(key: string, marker: SubagentMarker): void {
+    this.subagentSessions.delete(key);
+    this.subagentSessions.set(key, marker);
+    if (this.subagentSessions.size > MAX_REMEMBERED_SUBAGENT_SESSIONS) {
+      const oldest = this.subagentSessions.keys().next().value;
+      if (oldest !== undefined) this.subagentSessions.delete(oldest);
     }
   }
 
@@ -375,6 +386,16 @@ export class TranscriptEventProcessor {
 
     const session = this.getOrCreateSession(watch, sessionId);
     const sessionKey = this.getSessionKey(watch, sessionId);
+    const codex = schema.name === 'codex';
+    if (codex && (event.action === 'session_context' || event.action === 'session_end')) {
+      const turnId = getValueByPath(entry, 'payload.turn_id');
+      if (typeof turnId === 'string' && turnId && turnId !== session.codexTurnId) {
+        // A late completion must not summarize or clear the active turn.
+        if (event.action === 'session_end' && session.codexTurnId) return;
+        if (event.action === 'session_context') session.lastAssistantMessage = undefined;
+        session.codexTurnId = turnId;
+      }
+    }
     if (file) {
       (file.sessions ??= new Map()).set(sessionId, session.platformSource);
       const keys = this.fileSessionKeys.get(file) ?? new Set<string>();
@@ -396,14 +417,13 @@ export class TranscriptEventProcessor {
     const project = this.resolveProject(entry, watch, schema, event, session);
     if (project) session.project = project;
 
-    // Codex writes the subagent marker on the first (session_meta) line, as an
-    // object; learn it from whichever line carries it so later ingest events
-    // can be gated. Its presence is the test, not its contents.
-    if (watch.subagentSource && !session.isSubagent) {
-      const marker = getValueByPath(entry, watch.subagentSource.path);
+    // Full Codex watches also need the marker for capture and context filters.
+    const source = watch.subagentSource ?? (codex && event.action === 'session_context' ? CODEX_SUBAGENT_SOURCE : undefined);
+    if (source && !session.subagent) {
+      const marker = getValueByPath(entry, source.path);
       if (marker !== undefined && marker !== null) {
-        session.isSubagent = true;
-        this.rememberSubagentSession(this.getSessionKey(watch, sessionId));
+        session.subagent = codex ? { agentType: codexSubagentType(entry, marker) } : {};
+        this.rememberSubagentSession(sessionKey, session.subagent);
       }
     }
 
@@ -413,7 +433,7 @@ export class TranscriptEventProcessor {
     // from the map instead of lingering.
     if (
       watch.subagentOnly &&
-      !session.isSubagent &&
+      !session.subagent &&
       event.action !== 'session_context' &&
       event.action !== 'session_end'
     ) {
@@ -434,6 +454,8 @@ export class TranscriptEventProcessor {
         case 'session_context':
           break;
         case 'session_init':
+          // A rollout can resume without a terminal record for the previous turn.
+          if (codex) session.lastAssistantMessage = undefined;
           await this.handleSessionInit(session, fields, eventOccurredAtEpochMs);
           if (watch.context?.updateOn?.includes('session_start')) {
             await this.updateContext(session, watch);
@@ -447,9 +469,13 @@ export class TranscriptEventProcessor {
           if (prompt) await this.anchorUserPrompt(session, prompt, eventOccurredAtEpochMs);
           break;
         }
-        case 'assistant_message':
-          session.lastAssistantMessage = this.resolveMessageText(fields.message) ?? session.lastAssistantMessage;
+        case 'assistant_message': {
+          const phase = codex ? getValueByPath(entry, 'payload.phase') : undefined;
+          if (phase == null || phase === 'final_answer') {
+            session.lastAssistantMessage = this.resolveMessageText(fields.message) ?? session.lastAssistantMessage;
+          }
           break;
+        }
         case 'tool_use':
           await this.handleToolUse(session, watch, fields, eventOccurredAtEpochMs, file);
           break;
@@ -463,6 +489,15 @@ export class TranscriptEventProcessor {
           await this.sendFileEdit(session, fields, eventOccurredAtEpochMs);
           break;
         case 'session_end':
+          if (codex) {
+            // Some Codex rollouts carry the answer only on task_complete.
+            const type = getValueByPath(entry, 'payload.type');
+            if (type === 'turn_aborted') session.lastAssistantMessage = undefined;
+            if (type === 'task_complete') {
+              const reply = getValueByPath(entry, 'payload.last_agent_message');
+              if (typeof reply === 'string' && reply.trim()) session.lastAssistantMessage = reply;
+            }
+          }
           await this.handleSessionEnd(session, watch);
           break;
         default:
@@ -585,7 +620,7 @@ export class TranscriptEventProcessor {
       }, eventOccurredAtEpochMs);
     } else if (toolName && toolId) {
       if (!session.pendingTools) session.pendingTools = new Map();
-      const tool: PendingTool = { toolName, toolInput };
+      const tool: PendingTool = { toolName, toolInput, cwd: session.cwd };
       if (file) this.pendingToolOwners.set(tool, file);
       session.pendingTools.set(toolId, tool);
     }
@@ -624,12 +659,14 @@ export class TranscriptEventProcessor {
     }
 
     if (toolName) {
+      // A turn or even another file can supply the result after the session
+      // moves on. Use the call's directory without rewinding the session.
       await this.sendObservation(session, watch, {
         toolName,
         toolInput,
         toolResponse,
         toolUseId: toolId,
-      }, eventOccurredAtEpochMs);
+      }, eventOccurredAtEpochMs, pending?.cwd);
       if (toolId) {
         if (session.pendingTools && session.pendingTools.get(toolId) === pending) session.pendingTools.delete(toolId);
         const ownerTools = owner?.pendingTools?.[this.getSessionKey(watch, session.sessionId)];
@@ -662,10 +699,10 @@ export class TranscriptEventProcessor {
     return buildQualifiedToolError(stripMemoryTags(rawText)) as unknown as Record<string, unknown>;
   }
 
-  private async sendObservation(session: SessionState, watch: WatchTarget, fields: Record<string, unknown>, eventOccurredAtEpochMs: number | null): Promise<void> {
+  private async sendObservation(session: SessionState, watch: WatchTarget, fields: Record<string, unknown>, eventOccurredAtEpochMs: number | null, cwd = session.cwd): Promise<void> {
     const rawToolName = typeof fields.toolName === 'string' ? fields.toolName : undefined;
     if (!rawToolName) return;
-    if (!session.cwd) {
+    if (!cwd) {
       this.skipWithoutCwd(session, 'observation');
       return;
     }
@@ -674,7 +711,7 @@ export class TranscriptEventProcessor {
     const toolInput = this.maybeParseJson(fields.toolInput);
     const payload = {
       contentSessionId: session.sessionId,
-      cwd: session.cwd,
+      cwd,
       toolName,
       ...(toolName !== rawToolName ? { nativeToolName: rawToolName } : {}),
       // Freeform patch calls need the same recognized field as structured
@@ -683,7 +720,9 @@ export class TranscriptEventProcessor {
       toolResponse: this.maybeParseJson(fields.toolResponse),
       platformSource: session.platformSource,
       toolUseId: typeof fields.toolUseId === 'string' ? fields.toolUseId : undefined,
-      agentId: resolveWatchAgentId(watch),
+      // The child thread owns the call. A watch id alone can be a main-agent seat.
+      agentId: resolveWatchAgentId(watch) ?? (session.subagent?.agentType ? session.sessionId : undefined),
+      agentType: session.subagent?.agentType,
       eventOccurredAtEpochMs,
     };
     if (this.observationTransport === 'spool') {
@@ -752,7 +791,7 @@ export class TranscriptEventProcessor {
   private async handleSessionEnd(session: SessionState, watch: WatchTarget): Promise<void> {
     // A suppressed top-level session reaches here only to be cleaned up; its
     // summary and context belong to the native hooks, not the transcript watch.
-    if (!watch.subagentOnly || session.isSubagent) {
+    if (!watch.subagentOnly || session.subagent) {
       await this.queueSummary(session);
       await this.updateContext(session, watch);
     }

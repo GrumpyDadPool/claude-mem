@@ -99,6 +99,12 @@ export interface ObserverRequestLabel {
    */
   generationId?: string;
   onUsage?: (sample: ObserverUsageSample, servedModel: string | undefined) => void;
+  /**
+   * The live session behind the request, for a provider that waits for an
+   * agent slot before sending: its abort cancels the wait, and its database id
+   * is what SessionRoutes looks a parked session up by. Local only, never sent.
+   */
+  slotOwner?: { sessionDbId: number; signal: AbortSignal };
 }
 
 /**
@@ -117,6 +123,7 @@ function generationLabel(session: ActiveSession, kind: ObserverRequestLabel['kin
     kind,
     sessionId: anonymousSessionId(session.contentSessionId),
     generationId: session.observerGenerationId,
+    slotOwner: { sessionDbId: session.sessionDbId, signal: session.abortController.signal },
   };
 }
 
@@ -684,6 +691,11 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
    */
   protected readonly rejectAbortedObservation: boolean = false;
 
+  /** Whether this live request should skip optional field model calls. */
+  protected preferBoundedFields(_session: ActiveSession): boolean {
+    return false;
+  }
+
   /** Providers may extend an observation request with immediately available work. */
   protected observationTurnPrompt(session: ActiveSession, first: PendingMessageWithId, prompt: ObservationPromptParts): string {
     const fieldMaxChars = observationFieldMaxChars(session.observerContextWindowTokens);
@@ -739,15 +751,29 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     // Retire a full generation BEFORE sending, so the request that would cross
     // the ceiling is never paid for. The batch is preserved and drained by the
     // fresh generation the next ingest starts (#3800).
-    if (shouldRecycleConversation(session.conversationHistory, this.conversationMaxChars(session), session.lastContextTokens)) {
-      await recycleObserverConversation(
-        session,
-        this.sessionManager,
-        worker,
-        'budget',
-        describeGenerationUsage(session.conversationHistory, session.lastContextTokens),
-      );
-      return true;
+    const maxChars = this.conversationMaxChars(session);
+    if (shouldRecycleConversation(session.conversationHistory, maxChars, session.lastContextTokens)) {
+      // Transient runs cannot resume after a generator exit. Before paying for
+      // the next batch, reopen just the approved frame of this same turn.
+      // Keep the original queue, abort signal, admission and fixed budget.
+      // A rejected request still takes the ordinary failure path.
+      const frame = session.conversationHistory[0];
+      if (session.isTransientRecovery && session.transientMessageSource && session.fixedPaidSendBudget
+          && session.conversationHistory.length > 1 && frame?.framing && frame.role === 'user'
+          && session.observerPromptNumber === session.lastPromptNumber
+          && message.prompt_number === session.lastPromptNumber
+          && !shouldRecycleConversation([frame], maxChars)) {
+        openObserverGeneration(session, frame.content);
+      } else {
+        await recycleObserverConversation(
+          session,
+          this.sessionManager,
+          worker,
+          'budget',
+          describeGenerationUsage(session.conversationHistory, session.lastContextTokens),
+        );
+        return true;
+      }
     }
 
     // An oversized payload is condensed by a bounded model pass before the
@@ -757,6 +783,7 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     // A newer user prompt may arrive while the payload is being condensed.
     let responseContext = {
       ...snapshotResponseContext(session),
+      project: message.captureProject ?? session.project,
       promptNumber: message.prompt_number ?? session.lastPromptNumber,
     };
     const fieldMaxChars = observationFieldMaxChars(session.observerContextWindowTokens);
@@ -771,7 +798,7 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
       resolveFieldOptimizeTimeoutMs,
       session.observerContextWindowTokens,
       () => this.fieldCompressionMaxOutputTokens(),
-      resolveFieldCondenseEnabled,
+      () => !this.preferBoundedFields(session) && resolveFieldCondenseEnabled(),
     );
     // A cancelled field pass falls back to its raw value. Its ended session
     // must not turn that fallback into another paid observation request.

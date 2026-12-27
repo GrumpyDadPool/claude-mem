@@ -32,7 +32,7 @@ import type { SearchResults, StrategySearchResult, DateRange } from './search/in
 import { assertSearchHasQueryOrFilter } from './search/SearchOrchestrator.js';
 import { isCategoryRequested, type SearchCategory, type SearchFallbackReason } from './search/types.js';
 import { MeaningSearchUnavailableError } from './search/errors.js';
-import { projectReadKeysFor, requestedSearchProjects } from './search/project-where-filter.js';
+import { projectReadKeysFor } from './search/project-where-filter.js';
 import { hydrateViewerSearchRows } from './PaginationHelper.js';
 import { parseBranchHead, type BranchHead } from '../../utils/git-head.js';
 import { cutBranchScopeToStamped, resolveBranchScope, stampedCommitShas, type BranchScope } from '../git/branch-visibility.js';
@@ -477,6 +477,9 @@ export class SearchManager {
     if (args.deep !== undefined && ![true, false, 'true', 'false'].includes(args.deep)) {
       throw new AppError('deep must be true or false', 400, 'INVALID_SEARCH_REQUEST');
     }
+    if (args.includeScores !== undefined && ![true, false, 'true', 'false'].includes(args.includeScores)) {
+      throw new AppError('includeScores must be true or false', 400, 'INVALID_SEARCH_REQUEST');
+    }
     const state: ObservationSearchState = { status: 'not_requested' };
     const result = await this.searchMemory(args, telemetryOut, state, recencyWindow, viewer, vectorDeadlineMs);
     if (args.deep !== true && args.deep !== 'true') return result;
@@ -529,10 +532,8 @@ export class SearchManager {
       : resolvedBranchScope !== undefined ? resolvedBranchScope
         : await this.branchScopeFor(branchHead);
     if (branchScope) options.branchScope = branchScope;
-    // Match the timeline's direct project scope in the viewer. Checkout
-    // searches read historical keys too, so they can reach pre-re-key rows.
-    const projects = viewer ? requestedSearchProjects(options.project, options.projects)
-      : projectReadKeysFor(this.sessionStore, options.project, options.projects);
+    // Like the timeline, include every project merged into the selection.
+    const projects = projectReadKeysFor(this.sessionStore, options.project, options.projects);
     if (projects.length > 0) {
       options.projects = projects;
     } else {
@@ -547,8 +548,11 @@ export class SearchManager {
     let strategy: SearchTelemetryEnvelope['search_strategy'] = query ? 'fts' : 'filter_only';
     let fallbackReason: SearchFallbackReason = 'none';
     let semanticMatches: SearchResults | undefined;
+    let semanticDistances: Record<SearchCategory, Map<number, number>> | undefined;
+    let keywordMatchIds: Record<SearchCategory, Set<number>> | undefined;
     let semanticIncomplete = false;
     let windowNotice = '';
+    const includeScores = args.includeScores === true || args.includeScores === 'true';
 
     // `type` historically doubles as a document-category selector
     // ('observations' | 'sessions' | 'prompts'). But it is documented in the
@@ -664,6 +668,8 @@ export class SearchManager {
             keepSemanticWindow: limit === undefined,
           });
         ({ observations, sessions, prompts } = supplemented.results);
+        semanticDistances = supplemented.semanticDistances ?? vectorResult.semanticDistances;
+        keywordMatchIds = supplemented.keywordMatchIds;
         strategy = supplemented.strategy === 'sqlite' ? 'fts' : supplemented.strategy === 'hybrid' ? 'hybrid' : 'vector';
         // In relevance order 'hybrid' means both legs ranked rows; in date order
         // it means keywords refilled a category search by meaning left empty.
@@ -783,8 +789,25 @@ export class SearchManager {
               };
             })
           : observations;
+        const attachScores = <T extends { id: number }>(category: SearchCategory, rows: T[]) => {
+          if (!includeScores) return rows;
+          const distMap = semanticDistances?.[category];
+          const kwSet = keywordMatchIds?.[category];
+          return rows.map(row => {
+            const rawDist = distMap?.get(row.id);
+            const hasSemantic = typeof rawDist === 'number' && Number.isFinite(rawDist);
+            const hasKeyword = !vectorUsed || (kwSet?.has(row.id) ?? false);
+            // Round to six decimal places so cosine distances serialize cleanly without float noise.
+            const semanticDistance = hasSemantic ? Math.round(rawDist * 1_000_000) / 1_000_000 : null;
+            const matchedBy = hasSemantic && hasKeyword ? 'both' : hasSemantic ? 'meaning' : 'keyword';
+            return { ...row, semanticDistance, matchedBy };
+          });
+        };
         return {
-          observations: exportedObservations, sessions, prompts, totalResults, query: query || '',
+          observations: attachScores('observations', exportedObservations),
+          sessions: attachScores('sessions', sessions),
+          prompts: attachScores('prompts', prompts),
+          totalResults, query: query || '',
           ...(keywordFailed && { keywordFailures }),
           ...(keywordFallback && { keywordFallback }),
         };
