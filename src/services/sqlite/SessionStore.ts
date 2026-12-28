@@ -3956,10 +3956,10 @@ export class SessionStore {
     return this.localSyncDeviceId;
   }
 
-  getWorkStateEntries(projects: string[], listName?: string): WorkStateEntry[] {
+  getWorkStateEntries(projects: string[], listName?: string, checkoutProjects = projects): WorkStateEntry[] {
     return scopeWorkStateEntries(
       getWorkStateEntriesRows(this.db, this.getProjectReadKeys(projects), listName, this.localSyncDeviceId),
-      projects,
+      checkoutProjects,
     );
   }
 
@@ -4711,12 +4711,20 @@ export class SessionStore {
     return id;
   }
 
+  /** The worker may have committed a Codex submit even if its reply timed out.
+   * Check the exact row chosen for the event, never an older public prompt. */
+  hasNativePrompt(sessionDbId: number, promptNumber: number, nativePromptId: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM user_prompts
+      WHERE session_db_id = ? AND prompt_number = ? AND native_prompt_id = ?`)
+      .get(sessionDbId, promptNumber, nativePromptId);
+  }
+
   /** The native key claims one prompt atomically, including across worker restarts.
    * Equal text with a different key is a new real turn. No time window applies.
    * It is scoped by the DB session (platform_source + content_session_id).
    */
   saveNativeUserPrompt(contentSessionId: string, sessionDbId: number, nativePromptId: string, promptText: string, identityPromptText = promptText,
-    options: { createdAtEpoch?: number; reopenSession?: boolean } = {}): {
+    options: { createdAtEpoch?: number; reopenSession?: boolean; submittedByAgentId?: string } = {}): {
     id: number; promptNumber: number; duplicate: boolean;
   } {
     if (!nativePromptId || nativePromptId.length > 256 || /[\s\x00-\x1f\x7f]/.test(nativePromptId)) {
@@ -4736,7 +4744,8 @@ export class SessionStore {
       }
       const promptNumber = this.getPromptNumberFromUserPrompts(contentSessionId, sessionDbId) + 1;
       if (options.reopenSession !== false) this.reopenCompletedSession(sessionDbId);
-      const id = this.saveUserPrompt(contentSessionId, promptNumber, text, sessionDbId, nativePromptId, promptHash, options.createdAtEpoch);
+      const id = this.saveUserPrompt(contentSessionId, promptNumber, text, sessionDbId, nativePromptId, promptHash,
+        options.createdAtEpoch, options.submittedByAgentId);
       return { id, promptNumber, duplicate: false };
     }).immediate();
     if (!result.duplicate) this.promptCommitted('saveNativeUserPrompt', sessionDbId, result.id);
@@ -5751,14 +5760,13 @@ export class SessionStore {
     // supply milliseconds. Use the existing *_created_ms expression indexes
     // before LIMIT, while keeping each returned row's stored value intact.
     const anchorEpoch = anchorObservationId === null ? anchorTime : epochMs(anchorTime);
-    const observationMs = asMs('o.created_at_epoch');
-    const boundaryMs = (rows: { created_at_epoch: number }[]) =>
-      rows.length ? epochMs(rows[rows.length - 1].created_at_epoch) : anchorEpoch;
-
-    let startEpoch: number;
-    let endEpoch: number;
+    let observationBounds: { start: number; end: number } | undefined;
 
     if (anchorObservationId !== null) {
+      const observationMs = asMs('o.created_at_epoch');
+      const boundaryMs = (rows: { created_at_epoch: number }[]) =>
+        rows.length ? epochMs(rows[rows.length - 1].created_at_epoch) : anchorEpoch;
+
       // Give SQLite a scalar range on the expression index. A tuple comparison
       // on (normalized time, id) scans that index. Only ties need the ID check.
       const beforeQuery = `
@@ -5788,8 +5796,7 @@ export class SessionStore {
           return { observations: [], sessions: [], prompts: [] };
         }
 
-        startEpoch = boundaryMs(beforeRecords);
-        endEpoch = boundaryMs(afterRecords);
+        observationBounds = { start: boundaryMs(beforeRecords), end: boundaryMs(afterRecords) };
       } catch (err) {
         if (err instanceof Error) {
           logger.error('DB', 'Error getting boundary observations', { project }, err);
@@ -5798,125 +5805,66 @@ export class SessionStore {
         }
         return { observations: [], sessions: [], prompts: [] };
       }
-    } else {
-      // Strict comparisons: rows tied exactly at anchorEpoch (routine, since
-      // storeObservations() stamps a turn's observations and its session
-      // summary with one shared timestamp) must not compete with real
-      // before/after rows for depth budget. They're picked up regardless by
-      // the final inclusive [startEpoch, endEpoch] range query below, so
-      // excluding them here at the boundary step is enough to guarantee
-      // exactly depthBefore/depthAfter real neighbors on each side, whether
-      // zero, one, or many rows tie the anchor.
-      const beforeQuery = `
-        SELECT o.created_at_epoch
-        FROM observations o
-        LEFT JOIN sdk_sessions src ON src.memory_session_id = o.memory_session_id
-        WHERE ${observationMs} < ? ${observationScope.clause}
-        ORDER BY ${observationMs} DESC
-        LIMIT ?
-      `;
-      const afterQuery = `
-        SELECT o.created_at_epoch
-        FROM observations o
-        LEFT JOIN sdk_sessions src ON src.memory_session_id = o.memory_session_id
-        WHERE ${observationMs} > ? ${observationScope.clause}
-        ORDER BY ${observationMs} ASC
-        LIMIT ?
-      `;
-
-      try {
-        const beforeRecords = this.db.prepare(beforeQuery).all(anchorEpoch, ...observationScope.params, depthBefore) as Array<{created_at_epoch: number}>;
-        const afterRecords = this.db.prepare(afterQuery).all(anchorEpoch, ...observationScope.params, depthAfter) as Array<{created_at_epoch: number}>;
-
-        // No early return on "both empty" here: unlike the id-anchored branch,
-        // an empty before/after pair does not mean nothing matches, rows
-        // tied exactly at anchorEpoch are excluded from both by design (see
-        // above) and still need the final range query below to surface them.
-        startEpoch = boundaryMs(beforeRecords);
-        endEpoch = boundaryMs(afterRecords);
-      } catch (err) {
-        if (err instanceof Error) {
-          logger.error('DB', 'Error getting boundary timestamps', { project }, err);
-        } else {
-          logger.error('DB', 'Error getting boundary timestamps with non-Error', {}, new Error(String(err)));
-        }
-        return { observations: [], sessions: [], prompts: [] };
-      }
     }
 
-    // The rendered timeline counts all three record kinds. Observation-only
-    // bounds miss prompts and summaries outside the observation history (or
-    // every neighbor when a project has no observations). Probe those kinds
-    // with the same scope and include their requested boundary epochs too.
-    for (const source of [
-      { alias: 'ss', from: 'session_summaries ss LEFT JOIN sdk_sessions src ON src.memory_session_id = ss.memory_session_id', scope: summaryScope },
-      { alias: 'up', from: 'user_prompts up JOIN sdk_sessions s ON up.session_db_id = s.id', scope: promptScope },
-    ]) {
-      const sourceMs = asMs(`${source.alias}.created_at_epoch`);
-      for (const side of [
-        { comparison: '<', order: 'DESC', depth: depthBefore },
-        { comparison: '>', order: 'ASC', depth: depthAfter },
-      ]) {
-        if (side.depth === 0) continue;
-        const rows = this.db.prepare(`
-          SELECT ${source.alias}.created_at_epoch
-          FROM ${source.from}
-          WHERE ${sourceMs} ${side.comparison} ? ${source.scope.clause}
-          ORDER BY ${sourceMs} ${side.order}
-          LIMIT ?
-        `).all(anchorEpoch, ...source.scope.params, side.depth) as Array<{ created_at_epoch: number }>;
-        const boundary = boundaryMs(rows);
-        startEpoch = Math.min(startEpoch, boundary);
-        endEpoch = Math.max(endEpoch, boundary);
-      }
-    }
-
-    // A sparse category can stretch the shared time window over thousands of
-    // rows in a dense one. Only depthBefore/depthAfter neighbors per category
-    // can survive the final merged depth selection; apply those limits before
-    // hydrating full bodies. Keep the entire anchor epoch group, which an
-    // epoch/session anchor deliberately returns even with zero depth.
+    // Each side already selects the nearest rows of its kind. A separate
+    // timestamp probe would scan the same range for the same limit. Keep
+    // the entire anchor group outside both limits, even at zero depth.
+    // Pick ids first and hydrate after: a project-scoped side can sort the
+    // project's whole history, and that sort must not carry full bodies.
     const readCandidates = <T>(
       select: string,
       from: string,
       alias: string,
-      scope: { clause: string; params: any[] }
+      scope: { clause: string; params: any[] },
+      bounds?: { start: number; end: number },
     ): T[] => {
       const stamp = asMs(`${alias}.created_at_epoch`);
       return this.db.prepare(`
-        SELECT * FROM (
-          SELECT * FROM (
-            SELECT ${select} FROM ${from}
-            WHERE ${stamp} >= ? AND ${stamp} < ? ${scope.clause}
+        SELECT ${select} FROM ${from}
+        WHERE ${alias}.id IN (
+          SELECT id FROM (
+            SELECT ${alias}.id FROM ${from}
+            WHERE ${stamp} < ? ${bounds ? `AND ${stamp} >= ?` : ''} ${scope.clause}
             ORDER BY ${stamp} DESC, ${alias}.id DESC LIMIT ?
           )
           UNION ALL
-          SELECT ${select} FROM ${from}
+          SELECT ${alias}.id FROM ${from}
           WHERE ${stamp} = ? ${scope.clause}
           UNION ALL
-          SELECT * FROM (
-            SELECT ${select} FROM ${from}
-            WHERE ${stamp} > ? AND ${stamp} <= ? ${scope.clause}
+          SELECT id FROM (
+            SELECT ${alias}.id FROM ${from}
+            WHERE ${stamp} > ? ${bounds ? `AND ${stamp} <= ?` : ''} ${scope.clause}
             ORDER BY ${stamp} ASC, ${alias}.id ASC LIMIT ?
           )
         )
-        ORDER BY ${asMs('created_at_epoch')} ASC, id ASC
+        ORDER BY ${stamp} ASC, ${alias}.id ASC
       `).all(
-        startEpoch, anchorEpoch, ...scope.params, depthBefore,
+        anchorEpoch, ...(bounds ? [bounds.start] : []), ...scope.params, depthBefore,
         anchorEpoch, ...scope.params,
-        anchorEpoch, endEpoch, ...scope.params, depthAfter,
+        anchorEpoch, ...(bounds ? [bounds.end] : []), ...scope.params, depthAfter,
       ) as T[];
     };
 
-    const observations = readCandidates<ObservationRecord>('o.*',
-      'observations o LEFT JOIN sdk_sessions src ON src.memory_session_id = o.memory_session_id',
-      'o', observationScope);
     const sessions = readCandidates<SessionSummaryRecord>('ss.*',
       'session_summaries ss LEFT JOIN sdk_sessions src ON src.memory_session_id = ss.memory_session_id',
       'ss', summaryScope);
     const prompts = readCandidates<UserPromptRecord>(
       `up.*, s.project, s.memory_session_id, COALESCE(NULLIF(s.platform_source, ''), '${DEFAULT_PLATFORM_SOURCE}') as platform_source`,
       'user_prompts up JOIN sdk_sessions s ON up.session_db_id = s.id', 'up', promptScope);
+
+    // Ties can consume an ID anchor's entire observation depth. Extend its
+    // window to the other kinds' boundaries using their already sorted rows.
+    if (observationBounds) {
+      for (const rows of [sessions, prompts]) {
+        if (!rows.length) continue;
+        observationBounds.start = Math.min(observationBounds.start, epochMs(rows[0].created_at_epoch));
+        observationBounds.end = Math.max(observationBounds.end, epochMs(rows[rows.length - 1].created_at_epoch));
+      }
+    }
+    const observations = readCandidates<ObservationRecord>('o.*',
+      'observations o LEFT JOIN sdk_sessions src ON src.memory_session_id = o.memory_session_id',
+      'o', observationScope, observationBounds);
 
     return {
       observations,
@@ -6353,6 +6301,7 @@ export class SessionStore {
     created_at_epoch: number;
     native_prompt_id?: string | null;
     native_prompt_hash?: string | null;
+    submitted_by_agent_id?: string | null;
   }): { imported: boolean; id: number } {
     let sessionDbId: number | null = null;
     const normalizedPlatformSource = prompt.platform_source
@@ -6411,8 +6360,8 @@ export class SessionStore {
     const stmt = this.db.prepare(`
       INSERT INTO user_prompts (
         session_db_id, content_session_id, prompt_number, prompt_text,
-        created_at, created_at_epoch, native_prompt_id, native_prompt_hash
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        created_at, created_at_epoch, native_prompt_id, native_prompt_hash, submitted_by_agent_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const result = stmt.run(
@@ -6423,7 +6372,8 @@ export class SessionStore {
       prompt.created_at,
       prompt.created_at_epoch,
       prompt.native_prompt_id ?? null,
-      prompt.native_prompt_hash ?? null
+      prompt.native_prompt_hash ?? null,
+      prompt.submitted_by_agent_id ?? null
     );
 
     const id = Number(result.lastInsertRowid);

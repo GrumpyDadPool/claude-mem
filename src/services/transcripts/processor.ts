@@ -15,6 +15,7 @@ import { projectsQueryString, projectsQueryValues } from '../../shared/project-l
 import { spoolHookEvent } from '../../cli/spool-hook-event.js';
 import { ingestObservation, ingestSummarize } from '../worker/http/shared.js';
 import { canonicalCaptureToolName } from '../../shared/capture-tool-names.js';
+import { CODEX_IMPORTED_TURN_PREFIX } from '../../shared/codex-rollout.js';
 import { boundValidationIssues, buildQualifiedToolError, parseValidationIssues } from '../../integrations/tool-call-issues.js';
 import { stripMemoryTags } from '../../utils/tag-stripping.js';
 
@@ -80,6 +81,7 @@ export interface TranscriptFileContext {
   /** Real host identity from the header, including non-UUID session IDs. */
   sessionId?: string;
   codexForkStarted?: boolean;
+  codexTaskId?: string | null;
   /** Every session this file's lines fed, content session id → platform source. */
   sessions?: Map<string, string>;
 }
@@ -94,6 +96,36 @@ function startsCodexChild(entry: unknown, child: string): boolean {
   return getValueByPath(entry, 'type') === 'event_msg'
     && getValueByPath(entry, 'payload.type') === 'thread_settings_applied'
     && getValueByPath(entry, 'payload.thread_id') === child;
+}
+
+/** Native prompts need the task ID before turn_context arrives. Desktop
+ * imports use the same boundaries but none of their content is live work. */
+function skipCodexImport(entry: unknown, file: TranscriptFileContext): boolean {
+  file.codexTaskId ??= null;
+  const importing = file.codexTaskId?.startsWith(CODEX_IMPORTED_TURN_PREFIX) ?? false;
+  const kind = getValueByPath(entry, 'type');
+  if (kind !== 'event_msg' && kind !== 'turn_context') return importing;
+
+  const type = getValueByPath(entry, 'payload.type');
+  const raw = getValueByPath(entry, 'payload.turn_id');
+  const id = typeof raw === 'string' && raw ? raw : null;
+  const imported = id?.startsWith(CODEX_IMPORTED_TURN_PREFIX) ?? false;
+  if (kind === 'turn_context') {
+    if (importing || imported) return true;
+    if (id) file.codexTaskId = id;
+    return false;
+  }
+  if (type === 'task_started') {
+    if (!id && importing) return true;
+    file.codexTaskId = id;
+    return imported;
+  }
+  if (type === 'task_complete' || type === 'turn_completed' || type === 'turn_aborted') {
+    // A late end of the copy cannot close the following native task.
+    if (id === file.codexTaskId || (!id && !importing)) file.codexTaskId = null;
+    if (imported) return true;
+  }
+  return importing;
 }
 
 /** How many subagent rollouts the processor remembers past their last turn. */
@@ -177,6 +209,7 @@ export class TranscriptEventProcessor {
     file.cwd = undefined;
     file.sessionId = undefined;
     file.codexForkStarted = undefined;
+    file.codexTaskId = undefined;
   }
 
   /** A transcript that is gone: its outstanding tool calls are dropped, and it lends none to other files. */
@@ -196,37 +229,51 @@ export class TranscriptEventProcessor {
     return new Set([...Object.keys(file.pendingTools ?? {}), ...(this.fileSessionKeys.get(file) ?? [])]);
   }
 
-  restoreCodexFork(
+  restoreCodexContext(
     header: unknown,
     file: TranscriptFileContext,
     watch: WatchTarget,
     schema: TranscriptSchema,
-    started?: boolean
+    started?: boolean,
+    taskId?: string | null
   ) {
-    if (schema.name !== 'codex') return;
+    if (schema.name !== 'codex' || getValueByPath(header, 'type') !== 'session_meta') return;
+    const sessionId = getValueByPath(header, 'payload.id');
+    if (typeof sessionId !== 'string' || !sessionId) return;
     const child = codexForkChild(header);
-    if (!child) return;
-    file.codexForkStarted = started ?? false;
-    if (started !== undefined) return;
+    if (taskId !== undefined && (!child || started !== undefined)) {
+      file.codexTaskId = taskId;
+      if (child) file.codexForkStarted = started;
+      return;
+    }
 
-    const key = this.getSessionKey(watch, child);
+    // On the first append at an old cursor or startAtEnd, recover only the
+    // native context. An older watcher could have saved the copy's cwd or calls.
+    file.codexTaskId = null;
+    if (child) file.codexForkStarted = false;
+    const key = this.getSessionKey(watch, sessionId);
     const pending = file.pendingTools?.[key];
     file.pendingTools = {};
-    file.cwd = undefined;
+    const cwd = getValueByPath(header, 'payload.cwd');
+    file.cwd = typeof cwd === 'string' && cwd.trim() ? cwd : undefined;
     return async (line: string) => {
-      if (!file.codexForkStarted) {
+      if (child && !file.codexForkStarted) {
         if (line.includes('thread_settings_applied') && startsCodexChild(JSON.parse(line), child)) file.codexForkStarted = true;
         return;
       }
-      if (!line.includes('turn_context') && !(pending && line.includes('call_id'))) return;
+      if (!line.includes('turn_context') && !(pending && line.includes('call_id'))
+        && !line.includes('task_started') && !line.includes('task_complete')
+        && !line.includes('turn_completed') && !line.includes('turn_aborted')) return;
       const entry = JSON.parse(line);
+      if (skipCodexImport(entry, file)) return;
       if (entry?.type === 'turn_context' && typeof entry.payload?.cwd === 'string' && entry.payload.cwd.trim()) {
         file.cwd = entry.payload.cwd;
       }
       const id = entry?.payload?.call_id;
       if (pending && typeof id === 'string' && Object.hasOwn(pending, id)
         && schema.events.some(event => event.action === 'tool_use' && matchesRule(entry, event.match, schema))) {
-        (file.pendingTools![key] ??= {})[id] = pending[id];
+        // Bind the saved call to its native directory before a later turn moves.
+        (file.pendingTools![key] ??= {})[id] = { ...pending[id], cwd: file.cwd };
       }
     };
   }
@@ -245,6 +292,7 @@ export class TranscriptEventProcessor {
         return;
       }
       if (!file.sessionId && codexForkChild(entry)) file.codexForkStarted = false;
+      if (skipCodexImport(entry, file)) return;
     }
     for (const event of schema.events) {
       if (!matchesRule(entry, event.match, schema)) continue;
@@ -448,6 +496,7 @@ export class TranscriptEventProcessor {
     if (event.action === 'session_context') this.applySessionContext(session, fields);
     // Whatever directory the session now has is the file's, for the next restart.
     if (file && session.cwd) file.cwd = session.cwd;
+    const promptTurn = codex ? file?.codexTaskId ?? undefined : undefined;
 
     try {
       switch (event.action) {
@@ -456,7 +505,7 @@ export class TranscriptEventProcessor {
         case 'session_init':
           // A rollout can resume without a terminal record for the previous turn.
           if (codex) session.lastAssistantMessage = undefined;
-          await this.handleSessionInit(session, fields, eventOccurredAtEpochMs);
+          await this.anchorUserPrompt(session, this.resolveMessageText(fields.prompt) ?? '', eventOccurredAtEpochMs, promptTurn);
           if (watch.context?.updateOn?.includes('session_start')) {
             await this.updateContext(session, watch);
           }
@@ -466,7 +515,7 @@ export class TranscriptEventProcessor {
           // memory, it left the session at prompt 0, so the observer got a
           // continuation with no user request and the batch was dropped (#3653).
           const prompt = this.resolveMessageText(fields.message) ?? this.resolveMessageText(fields.prompt);
-          if (prompt) await this.anchorUserPrompt(session, prompt, eventOccurredAtEpochMs);
+          if (prompt) await this.anchorUserPrompt(session, prompt, eventOccurredAtEpochMs, promptTurn);
           break;
         }
         case 'assistant_message': {
@@ -559,17 +608,12 @@ export class TranscriptEventProcessor {
     return parts.length > 0 ? parts.join('\n') : undefined;
   }
 
-  private async handleSessionInit(session: SessionState, fields: Record<string, unknown>, eventOccurredAtEpochMs: number | null): Promise<void> {
-    const prompt = this.resolveMessageText(fields.prompt) ?? '';
-    await this.anchorUserPrompt(session, prompt, eventOccurredAtEpochMs);
-  }
-
   /**
    * Record the turn's user prompt through the init path the hooks use, so the
    * worker has a user_prompts row for it. A failed handoff is skipped; the
    * transcript remains source evidence, not a backlog for later inference.
    */
-  private async anchorUserPrompt(session: SessionState, prompt: string, eventOccurredAtEpochMs: number | null): Promise<void> {
+  private async anchorUserPrompt(session: SessionState, prompt: string, eventOccurredAtEpochMs: number | null, turnId?: string): Promise<void> {
     if (prompt) {
       session.lastUserMessage = prompt;
     }
@@ -585,6 +629,10 @@ export class TranscriptEventProcessor {
         cwd,
         prompt,
         platform: session.platformSource,
+        ...(turnId ? { turnId } : {}),
+        // A Codex child receives its parent's briefing as a user message.
+        // A watch seat alone is not evidence of a child thread.
+        ...(session.subagent?.agentType ? { agentId: session.sessionId, agentType: session.subagent.agentType } : {}),
         eventOccurredAtEpochMs,
       });
     } catch (error: unknown) {
