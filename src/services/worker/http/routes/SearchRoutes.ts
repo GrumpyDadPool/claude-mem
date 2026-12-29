@@ -26,6 +26,7 @@ import { otherBranchesOutsideHistory } from '../../../git/branch-visibility.js';
 import { formatTranscriptMatches } from '../../../../shared/transcript-archive-format.js';
 import { isForeignBrowserRead, isForeignLoopbackBrowserWrite, isOwnViewerOrigin } from './SettingsRoutes.js';
 import { logger } from '../../../../utils/logger.js';
+import { AGENT_SEARCH_HEADER, readAgentSearchHeader } from '../../../../shared/agent-search-caller.js';
 import { stripMemoryTags } from '../../../../utils/tag-stripping.js';
 import { HOOK_TIMEOUTS } from '../../../../shared/hook-constants.js';
 import { createTimelineDateFormatters } from '../../../../shared/timeline-formatting.js';
@@ -112,6 +113,9 @@ import { SettingsDefaultsManager } from '../../../../shared/SettingsDefaultsMana
 import { RUNTIME_SKILLS } from '../../../../shared/runtime-skills.js';
 import { getViewerBaseUrl } from '../../../../shared/worker-utils.js';
 import { USER_SETTINGS_PATH } from '../../../../shared/paths.js';
+import { readObserverHealth } from '../../../../shared/observer-health.js';
+import { replayObserver } from '../../../history-import/observer-replay.js';
+import type { ConversationObserverCall } from '../../conversation-observation.js';
 import { currentUserSettingsSaveCount } from '../../../../shared/context-invalidation.js';
 import { getProjectContext, getProjectContextWithRoot } from '../../../../utils/project-name.js';
 import { isProjectExcluded } from '../../../../utils/project-filter.js';
@@ -120,7 +124,8 @@ import { captureEvent } from '../../../telemetry/telemetry.js';
 import { telemetryBuffer } from '../../../telemetry/buffer.js';
 import { proTrialLine } from '../../../../shared/pro-promo.js';
 import { CONTEXT_OUTPUT_LIMIT } from '../../../context/ContextBudget.js';
-import { teamBriefReserveChars } from '../../../../shared/teambrain.js';
+import { fetchTeamBrief, formatTeamBrief, teamBrainConnection, teamBriefReserveChars } from '../../../../shared/teambrain.js';
+import { teamBriefOn } from '../../../../shared/folder-context.js';
 import { ProgressiveMemorySearch } from '../../ProgressiveMemorySearch.js';
 import { progressiveSearchToolResult, progressiveSearchToolError, type ProgressiveSearchInput } from '../../../../shared/progressive-search.js';
 import { parseProjectList } from '../../../../shared/project-list.js';
@@ -196,6 +201,7 @@ const SEMANTIC_CONTEXT_FALLBACK_RESERVE_MS = 500;
 // Drex retrieval's budget when the caller names none. The prompt hook always
 // sends budgetMs; this keeps another caller inside the hook's default 10 s.
 const DREX_RETRIEVAL_DEFAULT_BUDGET_MS = 8_000;
+const CONTEXT_INJECT_TEAM_BRIEF_TIMEOUT_MS = 2_000;
 
 const archiveTurnSchema = z.object({
   project: z.string().trim().min(1).max(512),
@@ -216,6 +222,13 @@ const reobserveSchema = archiveTurnSchema.omit({ promptNumber: true, platformSou
   from: archiveTurnSchema.shape.promptNumber.optional(),
   to: archiveTurnSchema.shape.promptNumber.optional(),
   apply: z.boolean().optional(),
+}).strict();
+
+// `claude-mem observer dream --apply`: the CLI's own arguments, checked again by
+// dreamFromArchive's parser, so the worker applies them with the configured observer.
+const dreamSchema = z.object({
+  args: z.array(z.string().max(1_024)).min(1).max(24),
+  checkoutPath: z.string().min(1).max(4_096).optional(),
 }).strict();
 
 // Fail closed for observation-only filters and new filters until the archive
@@ -334,6 +347,10 @@ export function contextModeOptions(projectModeId: string | undefined, platformSo
 
 export class SearchRoutes extends BaseRouteHandler {
   private progressiveSearch?: ProgressiveMemorySearch;
+  /** The worker's configured observer (SessionManager.getConversationObserver). An applied replay uses it and nothing else. */
+  private configuredObserver: () => ConversationObserverCall | null | undefined = () => null;
+  /** Set by the worker: an agent's memory search that found nothing is a top-of-mind miss (TopOfMindRoutes.recordAgentMiss). */
+  private emptyAgentSearch: (query: string, project: string | undefined) => void = () => {};
   private cachedSettings: ReturnType<typeof SettingsDefaultsManager.loadFromFile> | null = null;
   private cachedSettingsAt = 0;
   private cachedSettingsSaveCount = -1;
@@ -467,6 +484,7 @@ export class SearchRoutes extends BaseRouteHandler {
 
     app.get('/api/search', this.handleUnifiedSearch.bind(this));
     app.post('/api/transcript/reobserve', requireLocalhost, validateBody(reobserveSchema), this.handleReobserve.bind(this));
+    app.post('/api/transcript/dream', requireLocalhost, validateBody(dreamSchema), this.handleDream.bind(this));
     app.post('/api/transcript/turn', requireLocalhost, validateBody(archiveTurnSchema), this.handleArchivedTurn.bind(this));
     app.post('/api/dumb-search', this.handleDumbSearch.bind(this));
     app.get('/api/timeline', this.handleUnifiedTimeline.bind(this));
@@ -533,6 +551,7 @@ export class SearchRoutes extends BaseRouteHandler {
       ? [{ ...first, text: `${notice}\n${first.text}` }, ...remaining]
       : result.content;
     const transcriptEvents = result.isError ? [] : await this.archiveMatches(req, args, searchTelemetry.result_count);
+    if (!result.isError && searchTelemetry.result_count === 0 && transcriptEvents.length === 0) this.noteEmptyAgentSearch(req, args);
     if (transcriptEvents.length) {
       res.setHeader('Cache-Control', 'no-store');
       res.json({ ...result, meaningSearch, transcriptEvents,
@@ -583,7 +602,70 @@ export class SearchRoutes extends BaseRouteHandler {
     }
   }
 
-  // An explicitly requested pass uses the local model. Never queue or save.
+  /** Set by the worker once top of mind's routes exist: an agent's empty memory search is recorded as a miss. */
+  setEmptyAgentSearchListener(listener: (query: string, project: string | undefined) => void): void {
+    this.emptyAgentSearch = listener;
+  }
+
+  /**
+   * An agent's own memory search (the MCP search tool sends AGENT_SEARCH_HEADER
+   * with its checkout project) that found nothing, not even in the transcript
+   * archive: a miss for top of mind, after the reply is on its way. A later
+   * page that is empty is not a miss, and neither is a hook's lookup or the viewer.
+   */
+  private noteEmptyAgentSearch(req: Request, args: Record<string, any>): void {
+    const agent = readAgentSearchHeader(req.get?.(AGENT_SEARCH_HEADER));
+    if (!agent) return;
+    if (typeof args.query !== 'string' || !args.query.trim() || Number(args.offset ?? 0) > 0 || args.deep === 'true') return;
+    const query = args.query;
+    const project = agent.project ?? (typeof args.project === 'string' && args.project.trim() ? args.project.trim() : undefined);
+    setImmediate(() => {
+      try { this.emptyAgentSearch(query, project); }
+      catch (error) { logger.debug('SEARCH', 'An empty agent search could not be recorded for top of mind', { error: error instanceof Error ? error.message : String(error) }); }
+    });
+  }
+
+  /** Set by the worker once its session routes exist: applying a replay sends through this observer. */
+  setConfiguredObserver(configured: () => ConversationObserverCall | null | undefined): void {
+    this.configuredObserver = configured;
+  }
+
+  private replayObserverFor() {
+    return replayObserver({
+      db: () => this.searchManager.getSessionStore().db,
+      configured: () => this.configuredObserver(),
+      settings: () => SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH),
+      readHealth: () => readObserverHealth(),
+    });
+  }
+
+  /** One applied replay at a time; a preview never calls a model. */
+  private async runReplay(res: Response, args: string[], apply: boolean, extra: { embeddings?: boolean; checkoutPath?: string } = {}) {
+    const { dreamFromArchive, DreamError } = await import('../../../../cli/observer-dream.js');
+    if (apply && this.reobserving) {
+      res.status(409).json({ error: 'A replay is already running on your observer.' });
+      return;
+    }
+    if (apply) this.reobserving = true;
+    try {
+      const result = await dreamFromArchive(args, {
+        dbPath: this.searchManager.getSessionStore().db.filename,
+        settingsPath: USER_SETTINGS_PATH,
+        checkoutPath: extra.checkoutPath,
+        embeddings: apply && extra.embeddings ? this.searchManager.getReplayEmbeddings() : undefined,
+        observer: this.replayObserverFor(),
+        isCancelled: () => res.destroyed,
+      });
+      res.json(result);
+    } catch (error) {
+      if (error instanceof DreamError) return this.badRequest(res, error.message);
+      res.status(503).json({ error: 'Re-observation unavailable. Check the archive and your Claude-Mem observer.' });
+    } finally {
+      if (apply) this.reobserving = false;
+    }
+  }
+
+  // An explicitly requested pass runs on the person's configured observer. Never queue or save.
   private reobserving = false;
   private handleReobserve = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     res.setHeader('Cache-Control', 'no-store');
@@ -599,26 +681,20 @@ export class SearchRoutes extends BaseRouteHandler {
     if (to != null) args.push('--to=' + to);
     if (cursor != null) args.push('--cursor=' + cursor);
     if (apply) args.push('--apply');
-    const { dreamFromArchive, DreamError } = await import('../../../../cli/observer-dream.js');
-    if (apply && this.reobserving) {
-      res.status(409).json({ error: 'A local observation is already running.' });
-      return;
+    await this.runReplay(res, args, apply === true, { embeddings: true });
+  });
+
+  // The CLI's `observer dream --apply`, with its --save. The CLI previews in its own process.
+  private handleDream = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
+    res.setHeader('Cache-Control', 'no-store');
+    // The archive routes' loopback boundary: the real socket, no forwarded headers, a loopback Host.
+    if (!req.is('application/json') || Object.keys(req.query).length || isForeignLoopbackBrowserWrite(req) ||
+        !req.socket || !isTrustedMediaRead(req)) {
+      return this.badRequest(res, 'Send the dream arguments from the Claude-Mem CLI.');
     }
-    if (apply) this.reobserving = true;
-    try {
-      const result = await dreamFromArchive(args, {
-        dbPath: this.searchManager.getSessionStore().db.filename,
-        settingsPath: USER_SETTINGS_PATH,
-        embeddings: apply ? this.searchManager.getReplayEmbeddings() : undefined,
-        isCancelled: () => res.destroyed,
-      });
-      res.json(result);
-    } catch (error) {
-      if (error instanceof DreamError) return this.badRequest(res, error.message);
-      res.status(503).json({ error: 'Local re-observation unavailable. Check the archive and installed Ollama model.' });
-    } finally {
-      if (apply) this.reobserving = false;
-    }
+    const { args, checkoutPath } = req.body as z.infer<typeof dreamSchema>;
+    if (!args.includes('--apply')) return this.badRequest(res, 'Preview a replay with the CLI; the worker only applies one.');
+    await this.runReplay(res, args, true, { checkoutPath });
   });
 
   private handleArchivedTurn = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
@@ -889,6 +965,7 @@ export class SearchRoutes extends BaseRouteHandler {
     }
     const forHuman = req.query.colors === 'true';
     const full = req.query.full === 'true';
+    const includeTeamBrief = !forHuman && req.query.includeTeamBrief === 'true';
     // Per-session hook notices are not part of the reusable cached body.
     const rawReserve = Number(req.query.reserveChars ?? 0);
     const reserveChars = Number.isFinite(rawReserve)
@@ -1008,6 +1085,29 @@ export class SearchRoutes extends BaseRouteHandler {
       }
     }
 
+    let responseBody = fillContextPlaceholders(rendered.body, respondedAtEpochMs);
+    if (includeTeamBrief) {
+      const settings = this.getCachedSettings();
+      const teamSettings = {
+        CLAUDE_MEM_TEAMBRAIN_URL: process.env.CLAUDE_MEM_TEAMBRAIN_URL ?? settings.CLAUDE_MEM_TEAMBRAIN_URL,
+        CLAUDE_MEM_TEAMBRAIN_TEAM_ID: process.env.CLAUDE_MEM_TEAMBRAIN_TEAM_ID ?? settings.CLAUDE_MEM_TEAMBRAIN_TEAM_ID,
+        CLAUDE_MEM_CLOUD_SYNC_TOKEN: process.env.CLAUDE_MEM_CLOUD_SYNC_TOKEN ?? settings.CLAUDE_MEM_CLOUD_SYNC_TOKEN,
+        CLAUDE_MEM_CLOUD_SYNC_USER_ID: process.env.CLAUDE_MEM_CLOUD_SYNC_USER_ID ?? settings.CLAUDE_MEM_CLOUD_SYNC_USER_ID,
+        CLAUDE_MEM_TEAMBRAIN_BRIEF_EXCLUDE: process.env.CLAUDE_MEM_TEAMBRAIN_BRIEF_EXCLUDE ?? settings.CLAUDE_MEM_TEAMBRAIN_BRIEF_EXCLUDE,
+      };
+      const teamBrain = teamBrainConnection(teamSettings);
+      const briefProject = projects[projects.length - 1];
+      if (teamBrain && briefProject && teamBriefOn(teamSettings, briefProject)) {
+        const briefResult = await fetchTeamBrief(teamBrain, briefProject, CONTEXT_INJECT_TEAM_BRIEF_TIMEOUT_MS, teamBrain.teamId || undefined);
+        const briefSection = briefResult.ok
+          ? formatTeamBrief(briefResult.value)
+          : `[claude-mem] TeamBrain brief unavailable: ${briefResult.reason}`;
+        if (briefSection) {
+          responseBody = responseBody ? `${responseBody}\n\n${briefSection}` : briefSection;
+        }
+      }
+    }
+
     if (standingRules?.sessionId) {
       const { sessionId, rules } = standingRules;
       const shownRules = (rendered.shownStandingRuleIndexes ?? []).map(index => rules[index]);
@@ -1015,7 +1115,7 @@ export class SearchRoutes extends BaseRouteHandler {
       res.once('finish', () => this.sessionRules.recordSessionStart(sessionId, shownRules));
     }
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-    res.send(fillContextPlaceholders(rendered.body, respondedAtEpochMs));
+    res.send(responseBody);
   }
 
   /**

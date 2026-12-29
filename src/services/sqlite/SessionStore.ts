@@ -61,7 +61,7 @@ import {
 } from './work-state.js';
 import { SettingsDefaultsManager, type SettingsDefaults } from '../../shared/SettingsDefaultsManager.js';
 import {
-  computeTitleNormKey, findTier0Canonical, bumpTokenDf, isFuzzyReady, recordTier1Candidates,
+  computePreFoldCaseTitleNormKey, computeTitleNormKey, findTier0Canonical, bumpTokenDf, isFuzzyReady, recordTier1Candidates,
   runDedupScan as runDedupScanAll,
   type DedupRuntimeConfig, type DedupCandidateStatus, type DedupCandidateVerdict,
 } from './dedup-store.js';
@@ -5298,7 +5298,8 @@ export class SessionStore {
 
           // Authored note revisions may keep a title while changing their facts.
           // They still dedupe exact content, but must not collapse by title alone.
-          const canonical = options.skipTitleDedup ? null : findTier0Canonical(this.db, project, titleNormKey, observation.title);
+          const canonical = options.skipTitleDedup ? null : findTier0Canonical(this.db, project, titleNormKey, observation.title,
+            computePreFoldCaseTitleNormKey(project, sessionPlatform, observation.title, subagent));
           if (canonical) {
             this.cachedStatement('UPDATE observations SET occurrence_count = occurrence_count + 1 WHERE id = ?').run(canonical.id);
             widenReusedStamp(canonical.id, observation.commit_sha);
@@ -6325,12 +6326,10 @@ export class SessionStore {
       }
     }
 
+    sessionDbId ??= this.resolvePromptSessionDbId(prompt.content_session_id, undefined, normalizedPlatformSource);
+    // Search joins prompts to their session. A content ID alone can also match a different platform.
     if (sessionDbId === null) {
-      sessionDbId = this.resolvePromptSessionDbId(
-        prompt.content_session_id,
-        undefined,
-        normalizedPlatformSource
-      );
+      throw new Error('No matching session for this prompt. Import its parent session first.');
     }
 
     // A prompt number is local to the writer's history. Synced devices can
@@ -6340,17 +6339,15 @@ export class SessionStore {
     // incoming receipt matches on it alone. Without one, or with no receipt hit,
     // the row matches on its number, text and time; an export taken before
     // receipts still matches a destination row that has gained one since.
-    const sessionClause = sessionDbId !== null ? 'session_db_id = ?' : 'content_session_id = ?';
-    const sessionKey = sessionDbId ?? prompt.content_session_id;
     const nativePromptId = prompt.native_prompt_id ?? null;
     const existingByReceipt = nativePromptId === null ? undefined : this.db.prepare(`
-      SELECT id FROM user_prompts WHERE ${sessionClause} AND native_prompt_id = ?
-    `).get(sessionKey, nativePromptId) as { id: number } | undefined;
+      SELECT id FROM user_prompts WHERE session_db_id = ? AND native_prompt_id = ?
+    `).get(sessionDbId, nativePromptId) as { id: number } | undefined;
     const existing = existingByReceipt ?? this.db.prepare(`
       SELECT id FROM user_prompts
-      WHERE ${sessionClause} AND prompt_number = ? AND prompt_text IS ? AND created_at_epoch = ?
+      WHERE session_db_id = ? AND prompt_number = ? AND prompt_text IS ? AND created_at_epoch = ?
         ${nativePromptId === null ? '' : 'AND native_prompt_id IS NULL'}
-    `).get(sessionKey, prompt.prompt_number, coerceBindValue(prompt.prompt_text),
+    `).get(sessionDbId, prompt.prompt_number, coerceBindValue(prompt.prompt_text),
       prompt.created_at_epoch) as { id: number } | undefined;
 
     if (existing) {

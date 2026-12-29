@@ -4,6 +4,60 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [18.1.1] - 2026-12-29
+
+### The worker keeps answering with a large history
+
+In 18.1.0, the first session to finish after a start made the worker count every past turn in one go. With a large history it stopped answering, used a full CPU core, and did the same again after each restart.
+
+- **The worker now stays responsive while it counts**, and the count itself is much faster. It still sends nothing to a model.
+- Thanks to @AlexanderKrum666 for a report precise enough to find it. (#8455, for #8430)
+
+### Privacy
+
+- Private text and secrets are stripped from imported Claude Code memories and from GBrain pages before they are cut to length. (#8402, #8403, thanks @xqnode)
+- More secrets are redacted in sync diagnostics and iMessage text. (#8418, #8419, thanks @xqnode)
+
+### Search and memory
+
+- Date-ordered search with a type filter no longer repeats results across pages. (#8404, thanks @liugedragon)
+- A single Chinese character can be found in archived conversations. (#8417, thanks @liugedragon)
+- Top of mind shows every match the model names, the same as cmem.ai. (#8399)
+- Importing prompts without a matching local session is refused with an error. (#8401, thanks @liugedragon)
+
+### Other fixes
+
+- The installer and `doctor` say when Claude-Mem has no login to write notes with. (#8388)
+- Folder context is regenerated under the checkout's own project. (#8408, thanks @liugedragon)
+- Pinning a decision suggests the newest checkout. (#8398, thanks @liugedragon)
+- Rules match Next.js intercepting routes such as `@modal/(.)photo`. (#8405, thanks @Oscar-Williams)
+- `timeline-report` and `weekly-digests` find the project name from a subdirectory. (#8406, thanks @Aman4563)
+- The gateway respects `GEMINI_CLI_HOME`, and puts back masked values when a model drops their braces in a plain JSON reply. (#8415, #8416, thanks @Ethan-Wang-dev)
+
+## [18.1.0] - 2026-12-29
+
+### Personal AI stories & short films
+
+- **Share stories on `my-space.ai`** cleaned up or as they are, and turn a story into a short film drawn by your own Claude. (#8363, #8377)
+- **Better Personal AI defaults:** Plays the public YouTube upload of the film, reads "family excluded" as a no, classifies 24-hour times and time ranges cleanly, and adds first entries under existing section wording. (#8354, #8358, #8360, #8384)
+
+### Top of mind & memory quality
+
+- **Layer 3 re-observation:** Real memory misses now re-observe automatically through your configured observer with no daily cap or wait, and file under the missed turn by number. (#8244, #8356, #8364, #8369)
+- **No silent count cuts & broader agent support:** Rules, tools, and graph nodes are no longer cut off by count limits, and Gemini and Codex both get Top of Mind. (#8385)
+- **Source-attributed rules & limits:** Planned-work limits require a source, observations record whose limit they capture, and rules in `CLAUDE.md` only count as yours where your own words ask for them. (#8366, #8373)
+
+### TeamBrain, multi-client parity & observers
+
+- **TeamBrain Phase 2C parity:** Consistent My Work and TeamBoard behavior across Windsurf and OpenClaw, with OpenClaw sending the local API token on TeamBrain requests and no longer creating an exclusive `plugins.allow` list on install. (#8081, #8350, #8379, #8382)
+- **Observer reliability & presets:** Added a Wafer preset for OpenAI-compatible observers, auto-fallback to `models_cache.json` when Codex rejects a configured model, and history replay / TITANS backfill / `import chats --apply` now always use your configured observer instead of assuming Ollama. (#8362, #8370, #8371, #8393)
+
+### Privacy, security & reliability fixes
+
+- **Stronger privacy & origin guards:** Strips `<private>` text and secrets from imported Top-of-Mind graphs, removes private text from saved Bash output before truncating, keeps replies to wholly private prompts out of summaries, and guards semantic context and transcript endpoints against foreign browser origins. (#8331, #8332, #8381, #8391, #8392)
+- **Installer & updater hardening:** Validates staged dependencies before stopping a working install, honors configured proxies when downloading Bun and `uv`, tolerates short Windows locks after probing Bun, distinguishes first installs from updates when Bun setup aborts, and keeps Cloud Sync approval visible during onboarding. (#7606, #7639, #7817, #8138, #8305, #8306)
+- **Search, timeline & client fixes:** Fixes cost-report completion accounting, worktree task closing, Unicode `?` file pattern matching, Windows forward-slash and composed/decomposed search highlighting, GitHub line-anchor file lookups, Endless Mode compaction in Claude Code, and Hermes/account-switch worker recovery. (#8326–#8345, #8352, #8353, #8361, #8368, #8374, #8376, #8378, #8383, #8386, #8389, #8390, #8395)
+
 ## [18.0.1] - 2026-12-28
 
 ### Memory comes back by itself on macOS

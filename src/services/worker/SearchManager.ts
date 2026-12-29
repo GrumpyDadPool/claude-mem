@@ -233,7 +233,7 @@ export class SearchManager {
           }
 
           const sess = item.data as SessionSummarySearchResult;
-          const title = sess.request || 'Session summary';
+          const title = singleLineTitle(sess.request || 'Session summary');
           const marker = isAnchor ? ' <- **ANCHOR**' : '';
 
           lines.push(`**🎯 #S${sess.id}** ${title}${branchTag(sess.branch)} (${formatDateTime(item.epoch)})${marker}`);
@@ -248,7 +248,8 @@ export class SearchManager {
           }
 
           const prompt = item.data as UserPromptSearchResult;
-          const truncated = prompt.prompt_text.length > 100 ? retainTextHeadTail(prompt.prompt_text, 100, 0).head + '...' : prompt.prompt_text;
+          const text = singleLineTitle(prompt.prompt_text);
+          const truncated = text.length > 100 ? retainTextHeadTail(text, 100, 0).head + '...' : text;
 
           lines.push(`**💬 User Prompt #${prompt.prompt_number}** (${formatDateTime(item.epoch)})`);
           lines.push(`> ${truncated}`);
@@ -619,10 +620,11 @@ export class SearchManager {
       options.limit = pageOffset + pageLimit;
     }
     const dateOrdered = options.orderBy === 'date_desc' || options.orderBy === 'date_asc';
-    const mixedTextIndex = format !== 'json' && format !== 'export' && !exactId
+    const textIndex = format !== 'json' && format !== 'export' && !exactId;
+    // Even for one kind, growing the pool can move new matches ahead of a page already shown.
+    const fixedDateWindow = textIndex && dateOrdered && textSearch;
+    const pagesMergedIndex = textIndex && pageOffset > 0
       && [searchObservations, searchSessions, searchPrompts].filter(Boolean).length > 1;
-    const fixedDateWindow = mixedTextIndex && dateOrdered && textSearch;
-    const pagesMergedIndex = mixedTextIndex && pageOffset > 0;
     const sqliteOptions = pagesMergedIndex ? { ...options, offset: 0, limit: pageOffset + pageLimit } : options;
 
     if (!textSearch) {
@@ -773,7 +775,7 @@ export class SearchManager {
         }), observations);
       }
       if (searchSessions) {
-        sessions = pageWithExact(this.sessionSearch.searchSessions(undefined, exactOptions), sessions);
+        sessions = pageWithExact(this.sessionSearch.searchSessions(undefined, { ...exactOptions, files }), sessions);
       }
       if (searchPrompts) {
         prompts = pageWithExact(this.sessionSearch.searchUserPrompts(undefined, exactOptions), prompts);
@@ -1143,7 +1145,7 @@ export class SearchManager {
       const anchorObs = filteredItems.find(item => item.type === 'observation' && item.data.id === anchorId);
       const anchorTitle = anchorObs && anchorObs.type === 'observation' ? ((anchorObs.data as ObservationSearchResult).title || 'Untitled') : 'Unknown';
       lines.push(`# Timeline for query: "${query}"`);
-      lines.push(`**Anchor:** Observation #${anchorId} - ${anchorTitle}`);
+      lines.push(`**Anchor:** Observation #${anchorId} - ${singleLineTitle(anchorTitle)}`);
     } else {
       lines.push(`# Timeline around anchor: ${anchorId}`);
     }
