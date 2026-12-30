@@ -157,6 +157,11 @@ def setting(settings: Dict[str, Any], key: str, default: str = "",
         # The worker accepts a numeric JSON port as well as a string.
         if isinstance(value, int) and not isinstance(value, bool):
             return str(value)
+        # A comma-separated setting may be saved as a JSON list.
+        if isinstance(value, list):
+            joined = ",".join(str(item) for item in value if item is not None)
+            if joined.strip():
+                return joined
     return default
 
 
@@ -216,6 +221,11 @@ def checkout_project(cwd: str) -> str:
     expired entry is recomputed so a changed git structure is picked up."""
     if not cwd:
         return ""
+    if os.name != "nt" and (cwd.startswith("\\\\") or re.match(r"^[A-Za-z]:[\\/]", cwd)):
+        # A POSIX gateway cannot inspect the Windows checkout. Match the worker's
+        # folder key so both deployments group notes under the same project.
+        folder = ntpath.normpath(cwd).rstrip("\\").rsplit("\\", 1)[-1]
+        return "drive-" + folder[0].upper() if re.fullmatch(r"[A-Za-z]:", folder) else folder
     now = time.monotonic()
     cached = _PROJECT_KEYS.get(cwd)
     if cached is not None:
@@ -478,6 +488,12 @@ class ClaudeMemClient:
                 del job  # Do not retain the last capture while waiting for the next write.
                 self._queue.task_done()
 
+    def _capture_backlogged(self) -> bool:
+        # Avoid expensive snapshots for captures we would drop. The sender may
+        # make progress meanwhile, so _enqueue still checks admission atomically.
+        with self._enqueue_lock:
+            return self._closed or self._queue.full()
+
     def _enqueue(self, job: Callable[[], None]) -> None:
         with self._enqueue_lock:
             if self._closed:
@@ -531,6 +547,8 @@ class ClaudeMemClient:
 
     def record_tool(self, session_id: str, cwd: str, tool_name: str, tool_input: Any,
                     tool_response: Any, tool_use_id: str = "") -> None:
+        if self._capture_backlogged():
+            return
         try:
             # The host may reuse its dictionaries as soon as this hook returns.
             # Strip before capping, and retain our own snapshot for the sender.
@@ -546,6 +564,8 @@ class ClaudeMemClient:
 
     def save_note(self, session_id: str, cwd: str, text: str, title: str,
                   metadata: Dict[str, Any]) -> None:
+        if self._capture_backlogged():
+            return
         try:
             metadata = copy.deepcopy(metadata)
         except Exception:  # noqa: BLE001 - keep the sender's fail-soft behavior

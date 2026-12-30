@@ -61,6 +61,29 @@ describe('context budget retains the largest fitting timeline prefix', () => {
     });
   }
 
+  it('keeps the newest complete facts that fit alongside the timeline', () => {
+    const observations = [1, 2, 3, 4].map(id => ({
+      ...observation(id), facts: JSON.stringify(['Exact code ' + id + ' ' + 'f'.repeat(200)]),
+    }));
+    const cfg = { ...config, fullObservationField: 'facts' as const, fullObservationCount: 4 };
+    const fit = (limit: number) => renderContextFromRows({ observations, summaries: [] }, {
+      reserveChars: CONTEXT_OUTPUT_LIMIT - limit, includeHealthWarning: false,
+    }, false, scope(cfg));
+    const two = unlimited(observations, [], { ...cfg, fullObservationCount: 2 });
+    expect(fit(two.length).text).toBe(two);
+    expect(fit(two.length - 1).text).toBe(unlimited(observations, [], { ...cfg, fullObservationCount: 1 }));
+
+    // A busy timeline can make even one fact too large alongside every title.
+    const threeRows = unlimited(observations.slice(0, 3), [], { ...cfg, fullObservationCount: 1 });
+    const busy = fit(threeRows.length);
+    expect(busy.text).toBe(threeRows);
+    expect(busy.stats?.observation_count).toBe(3);
+
+    observations[0].facts = JSON.stringify(['x'.repeat(CONTEXT_OUTPUT_LIMIT)]);
+    const titles = unlimited(observations, [], { ...cfg, fullObservationCount: 0 });
+    expect(fit(titles.length).text).toBe(titles);
+  });
+
   it('keeps the largest fitting session prefix before reducing observations', () => {
     const observations = [observation(1), observation(2)];
     const summaries = Array.from({ length: 12 }, (_, i) => summary(i + 1));
@@ -80,12 +103,14 @@ describe('context budget retains the largest fitting timeline prefix', () => {
     expect(result.text.length).toBeLessThanOrEqual(CONTEXT_OUTPUT_LIMIT);
   });
 
-  it('keeps the complete newest handoff and as many older titles as fit alongside the same observations', () => {
+  it.each(['latest', 'inline'])('keeps the complete %s handoff and as many older titles as fit alongside the same observations', layout => {
     const observations = [observation(1), observation(2)];
     const summaries = Array.from({ length: 7 }, (_, i) => summary(i + 1));
     const latest = summaries[0];
-    latest.created_at_epoch = observations[0].created_at_epoch;
-    latest.created_at = observations[0].created_at;
+    if (layout === 'latest') {
+      latest.created_at_epoch = observations[0].created_at_epoch;
+      latest.created_at = observations[0].created_at;
+    }
     latest.completed = 'The export tests passed.';
     latest.next_steps = 'Check Excel on Windows.';
     latest.notes = 'Hold the release until the manual check passes.';
@@ -94,6 +119,7 @@ describe('context budget retains the largest fitting timeline prefix', () => {
     const render = (sessionCount: number, full: boolean, reserveChars = 0, forHuman = false) =>
       renderContextFromRows({ observations, summaries }, {
         workStateSection, full, reserveChars, includeHealthWarning: false,
+        platformSource: layout === 'inline' ? 'codex' : undefined,
       }, forHuman, scope({ ...cfg, sessionCount }));
 
     // Space for exactly four titles with details. The work state is agent-only,

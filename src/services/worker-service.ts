@@ -1181,6 +1181,7 @@ export class WorkerService implements WorkerRef {
     this.server.registerRoutes(new ViewerRoutes(this.sseBroadcaster, this.dbManager, this.sessionManager,
       () => this.viewerSync.getSnapshot(), publicViewerUrl));
     const sessionRoutes = new SessionRoutes(this.sessionManager, this.dbManager, this.sdkAgent, this.geminiAgent, this.openRouterAgent, this.sessionEventBroadcaster, this, this.completionHandler, this.codexAgent, this.openAICompatAgent);
+    sessionRoutes.setOnTurnArchived(turn => this.topOfMindLayer3?.onTurnArchived(turn));
     this.sessionRoutes = sessionRoutes;
     this.server.registerRoutes(sessionRoutes);
     this.startPendingSessionResume(sessionRoutes);
@@ -1679,8 +1680,8 @@ export class WorkerService implements WorkerRef {
         },
       });
       // SessionStore has finished its Layer 3 migrations. Freeze only the
-      // prompt boundary here. Fresh live turns are outside the automatic count,
-      // which only shows how many turns wait and never sends them.
+      // prompt boundary here. It decides whether the one notice about past
+      // turns is shown, and nothing is counted or sent by itself.
       this.titansBackfill = new TitansBackfill({
         store: this.dbManager.getSessionStore(),
         configured: () => this.sessionManager.getConversationObserver(),

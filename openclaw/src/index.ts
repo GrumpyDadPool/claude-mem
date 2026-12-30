@@ -816,20 +816,13 @@ export default function claudeMemPlugin(api: OpenClawPluginApi): void {
     return baseProjectName;
   }
 
-  const sessionIds = new Map<string, string>();
-  const canonicalSessionKeys = new Map<string, string>();
-  const sessionAliasesByCanonicalKey = new Map<string, Set<string>>();
-  const recentPromptInits = new Map<string, number>();
+  type TrackedSession = { canonicalKey: string; contentSessionId: string; aliases: Set<string> };
+  const sessionsByKey = new Map<string, TrackedSession>();
+  const sessionsByAlias = new Map<string, TrackedSession>();
+  type RecentPromptInit = { contentSessionId: string; project: string; prompt: string; nativePromptId?: string; timestamp: number };
+  const recentPromptInits = new Set<RecentPromptInit>();
   const syncMemoryFile = userConfig.syncMemoryFile !== false; 
   const syncMemoryFileExclude = new Set(userConfig.syncMemoryFileExclude || []);
-
-  function getContentSessionId(sessionKey?: string): string {
-    const key = sessionKey || "default";
-    if (!sessionIds.has(key)) {
-      sessionIds.set(key, `openclaw-${key}-${Date.now()}`);
-    }
-    return sessionIds.get(key)!;
-  }
 
   function shouldInjectContext(ctx?: EventContext): boolean {
     if (!syncMemoryFile) return false;
@@ -845,59 +838,68 @@ export default function claudeMemPlugin(api: OpenClawPluginApi): void {
     conversationId?: string;
   };
 
-  function getSessionAliases(ctx: SessionTrackingContext): string[] {
-    const aliases = new Set<string>();
-    for (const rawKey of [ctx.sessionKey, ctx.conversationId, ctx.channelId]) {
-      const key = typeof rawKey === "string" ? rawKey.trim() : "";
-      if (key) aliases.add(key);
-    }
-    if (aliases.size === 0) aliases.add("default");
-    return Array.from(aliases);
+  function resolveSessionContext(ctx: SessionTrackingContext) {
+    const [sessionKey, ...fallbacks] = [ctx.sessionKey, ctx.conversationId, ctx.channelId]
+      .map((key) => typeof key === "string" ? key.trim() : "");
+    const aliases = fallbacks.filter(Boolean);
+    if (!sessionKey && !aliases.length) aliases.push("default");
+
+    // Resumed sessions can share a channel without a fresh session_start.
+    // Only hooks missing a session key should follow a conversation or channel alias.
+    const session = sessionKey
+      ? sessionsByKey.get(sessionKey)
+      : aliases.map((alias) => sessionsByAlias.get(alias) ?? sessionsByKey.get(alias)).find(Boolean);
+    return { sessionKey, aliases, session };
   }
 
-  function rememberSessionContext(ctx: SessionTrackingContext): { canonicalKey: string; contentSessionId: string } {
-    const aliases = getSessionAliases(ctx);
-    let canonicalKey = aliases.find((alias) => canonicalSessionKeys.has(alias));
-    canonicalKey = canonicalKey ? canonicalSessionKeys.get(canonicalKey)! : aliases[0];
-    let aliasSet = sessionAliasesByCanonicalKey.get(canonicalKey);
-    if (!aliasSet) {
-      aliasSet = new Set([canonicalKey]);
-      sessionAliasesByCanonicalKey.set(canonicalKey, aliasSet);
-    }
+  function rememberSessionContext(ctx: SessionTrackingContext): TrackedSession {
+    const { sessionKey, aliases, session } = resolveSessionContext(ctx);
+    const canonicalKey = sessionKey || aliases[0];
+    const current = session ?? {
+      canonicalKey,
+      contentSessionId: `openclaw-${canonicalKey}-${Date.now()}`,
+      aliases: new Set<string>(),
+    };
+    if (sessionKey && !session) sessionsByKey.set(sessionKey, current);
     for (const alias of aliases) {
-      aliasSet.add(alias);
-      canonicalSessionKeys.set(alias, canonicalKey);
+      const previous = sessionsByAlias.get(alias);
+      if (previous === current) continue;
+      // A late session_end for the previous owner must leave this alias intact.
+      previous?.aliases.delete(alias);
+      current.aliases.add(alias);
+      sessionsByAlias.set(alias, current);
     }
-    const contentSessionId = getContentSessionId(canonicalKey);
-    for (const alias of aliasSet) {
-      sessionIds.set(alias, contentSessionId);
-    }
-    return { canonicalKey, contentSessionId };
+    return current;
   }
 
-  function shouldSkipDuplicatePromptInit(contentSessionId: string, project: string, prompt: string): boolean {
+  function shouldSkipDuplicatePromptInit(contentSessionId: string, project: string, prompt: string, nativePromptId?: string): boolean {
     const now = Date.now();
-    for (const [key, timestamp] of recentPromptInits) {
-      if (now - timestamp > 2000) recentPromptInits.delete(key);
+    let match: RecentPromptInit | undefined;
+    for (const init of recentPromptInits) {
+      if (now - init.timestamp > 2000) {
+        recentPromptInits.delete(init);
+        continue;
+      }
+      if (init.contentSessionId !== contentSessionId || init.project !== project || init.prompt !== prompt) continue;
+      if (nativePromptId && init.nativePromptId && init.nativePromptId !== nativePromptId) continue;
+      match = init;
     }
-    const cacheKey = `${contentSessionId}::${project}::${prompt}`;
-    const lastSeenAt = recentPromptInits.get(cacheKey);
-    recentPromptInits.set(cacheKey, now);
-    return typeof lastSeenAt === "number" && now - lastSeenAt <= 2000;
+    if (match) {
+      // If the legacy hook came first, remember the matching ID so the next
+      // user message with the same text can still start a distinct turn.
+      match.nativePromptId ??= nativePromptId;
+      match.timestamp = now;
+      return true;
+    }
+    recentPromptInits.add({ contentSessionId, project, prompt, nativePromptId, timestamp: now });
+    return false;
   }
 
   function clearSessionContext(ctx: SessionTrackingContext): void {
-    const aliases = getSessionAliases(ctx);
-    const canonicalKey = aliases
-      .map((alias) => canonicalSessionKeys.get(alias))
-      .find(Boolean) || aliases[0];
-    const knownAliases = sessionAliasesByCanonicalKey.get(canonicalKey) || new Set([canonicalKey, ...aliases]);
-    for (const alias of knownAliases) {
-      canonicalSessionKeys.delete(alias);
-      sessionIds.delete(alias);
-    }
-    sessionAliasesByCanonicalKey.delete(canonicalKey);
-    sessionIds.delete(canonicalKey);
+    const { session } = resolveSessionContext(ctx);
+    if (!session) return;
+    if (sessionsByKey.get(session.canonicalKey) === session) sessionsByKey.delete(session.canonicalKey);
+    for (const alias of session.aliases) sessionsByAlias.delete(alias);
   }
 
   const CONTEXT_CACHE_TTL_MS = 60_000;
@@ -944,7 +946,7 @@ export default function claudeMemPlugin(api: OpenClawPluginApi): void {
     const { contentSessionId } = rememberSessionContext(ctx);
     const projectName = getProjectName(ctx);
 
-    if (shouldSkipDuplicatePromptInit(contentSessionId, projectName, promptText)) {
+    if (shouldSkipDuplicatePromptInit(contentSessionId, projectName, promptText, nativePromptId)) {
       api.logger.info(`[claude-mem] Skipping duplicate prompt init: contentSessionId=${contentSessionId} project=${projectName} via=${via}`);
       return;
     }
@@ -1083,6 +1085,8 @@ export default function claudeMemPlugin(api: OpenClawPluginApi): void {
     if (Array.isArray(event.messages)) {
       for (let i = event.messages.length - 1; i >= 0; i--) {
         const message = event.messages[i];
+        // A blocked run can end with a user message and no reply of its own.
+        if (message?.role === "user") break;
         if (message?.role === "assistant") {
           if (typeof message.content === "string") {
             lastAssistantMessage = message.content;
@@ -1113,11 +1117,10 @@ export default function claudeMemPlugin(api: OpenClawPluginApi): void {
 
   api.on("gateway_start", async () => {
     circuitReset();
-    sessionIds.clear();
+    sessionsByKey.clear();
+    sessionsByAlias.clear();
     contextCache.clear();
     recentPromptInits.clear();
-    canonicalSessionKeys.clear();
-    sessionAliasesByCanonicalKey.clear();
     api.logger.info("[claude-mem] Gateway started — session tracking reset");
   });
 
@@ -1306,15 +1309,12 @@ export default function claudeMemPlugin(api: OpenClawPluginApi): void {
       }
 
       const parts = raw.split(/\s+/);
-      let depthAfter = 5;
-      let depthBefore = 5;
-
-      if (parts.length >= 2 && /^\d+$/.test(parts[parts.length - 1])) {
-        depthAfter = parseLimit(parts.pop(), 5);
+      const depths: number[] = [];
+      while (depths.length < 2 && parts.length >= 2 && /^\d+$/.test(parts[parts.length - 1])) {
+        depths.unshift(parseLimit(parts.pop(), 5));
       }
-      if (parts.length >= 2 && /^\d+$/.test(parts[parts.length - 1])) {
-        depthBefore = parseLimit(parts.pop(), 5);
-      }
+      const depthBefore = depths[0] ?? 5;
+      const depthAfter = depths[1] ?? 5;
 
       const query = parts.join(" ");
       const params = new URLSearchParams({
@@ -1355,7 +1355,7 @@ export default function claudeMemPlugin(api: OpenClawPluginApi): void {
           "Claude-Mem Worker Status",
           `Status: ${health.status || "unknown"}`,
           `Port: ${workerPort}`,
-          `Active sessions: ${sessionIds.size}`,
+          `Active sessions: ${new Set([...sessionsByKey.values(), ...sessionsByAlias.values()]).size}`,
           `Observation feed: ${connectionState}`,
         ].join("\n") };
       } catch {

@@ -671,6 +671,12 @@ export interface ObservationPayload {
    */
   project?: string;
   /**
+   * The project the turn runs in, as the host's hook resolved it. A
+   * conversation can be resumed in another checkout, so neither the project it
+   * started in nor the one a later prompt moved the live session to names it.
+   */
+  turnProject?: string;
+  /**
    * Receipt join keys (frozen 2026-09-06). Both nullable and both pass-through:
    * Claude-Mem never derives them, it only echoes what a stamper supplied, so
    * `tool_uses` can be joined to an OpenRouter spend line. No cost field here —
@@ -835,6 +841,21 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
     return { ok: true, status: 'skipped', reason: 'codex_prompt_unavailable' };
   }
 
+  // OpenClaw names the session for the agent, but reports the tool's working
+  // folder as cwd. Keep the receipt and its observation in the same project,
+  // even if another prompt changes the active project while the tool is queued.
+  let captureProject = project;
+  if (platformSource === 'openclaw') {
+    const activeProject = sessionManager.getSession?.(sessionDbId)?.project;
+    captureProject = activeProject && activeProject !== 'unknown'
+      ? activeProject
+      : store.getSessionById(sessionDbId)?.project || project;
+    if (captureProject !== project) {
+      const hold = await teamAppGate(payload.mcpToolName ?? payload.toolName, platformSource, captureProject, settings);
+      if (hold) return { ok: true, status: 'skipped', reason: `team_app_${hold}` };
+    }
+  }
+
   if (!trackedTool && privacy.prompt.trim() && isPublicWorkStateTurn(store.db, telemetryAttribution)) {
     recordWorkStateTool(store.db, telemetryAttribution, payload.toolUseId, payload.toolName, payload.toolResponse);
   }
@@ -894,7 +915,7 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
         toolUseId: payload.toolUseId,
         contentSessionId: payload.contentSessionId,
         sessionDbId,
-        project,
+        project: captureProject,
         platformSource,
         toolName: payload.toolName,
         toolInput: cleanedToolInput,
@@ -1001,7 +1022,7 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
     });
   }
   const queuedMessageId = sessionManager.queueObservation(sessionDbId, {
-    ...(platformSource === 'codex' && projectContext?.primary ? { captureProject: project } : {}),
+    captureProject: platformSource === 'openclaw' || (platformSource === 'codex' && projectContext?.primary) ? captureProject : payload.turnProject,
     tool_name: payload.toolName,
     tool_input: cleanedToolInput,
     tool_response: cleanedToolResponse,
@@ -1080,6 +1101,8 @@ export interface SummarizePayload {
   observerClaudeConfigDir?: string | null;
   /** The checkout, from hosts that cannot check exclusions themselves. */
   cwd?: string;
+  /** The project the turn ran in; see ObservationPayload.turnProject. */
+  turnProject?: string;
   /** When the hook saw the Stop (hook spool entries only); see ObservationPayload. */
   enqueuedAtEpochMs?: number;
   /** Checkout branch and HEAD commit at the Stop (branch-scoped memory); validated before use. */
@@ -1193,10 +1216,17 @@ export async function ingestSummarize(
   }
   const gitHead = sanitizeGitHeadFields(payload.branch, payload.commitSha);
   const queuedMessageId = sessionManager.queueSummarize(sessionDbId, cleanedLastAssistantMessage, promptNumber, payload.enqueuedAtEpochMs, payload.cwd,
-    gitHead, privacy.prompt);
+    gitHead, privacy.prompt, payload.turnProject);
   if (queuedMessageId === 0) return { status: 'skipped', reason: 'live_buffer_limit' };
   // Enqueued: the hand-off point. Synchronously, before the generator kick.
   handoff.markHandedOff?.();
+
+  // Match the queued summary. A delayed Codex Stop can name an older checkout,
+  // and the active session can move again while the generator starts.
+  const observe = shouldObserveConversation(settings);
+  const captureProject = observe && platformSource === 'codex'
+    ? (requestCwd ? getProjectContext(payload.cwd).primary : sessionManager.getSession?.(sessionDbId)?.project)
+    : payload.turnProject;
 
   await ensureGeneratorRunning?.(sessionDbId, 'summarize');
 
@@ -1204,7 +1234,7 @@ export async function ingestSummarize(
 
   // TITANS: one live conversation-observation request for this turn, never
   // awaited, never queued. Its own gates skip it when off, busy or unhealthy.
-  if (shouldObserveConversation(settings)) {
+  if (observe) {
     void observeConversationTurn(
       {
         store,
@@ -1213,7 +1243,7 @@ export async function ingestSummarize(
         // The session's own mode (project or GStack), so its concepts match what startup reads back.
         mode: () => resolveSessionMode(sessionManager.getSession?.(sessionDbId)),
       },
-      { sessionDbId, promptNumber, assistantText: cleanedLastAssistantMessage, gitHead },
+      { sessionDbId, promptNumber, assistantText: cleanedLastAssistantMessage, gitHead, captureProject },
     ).catch(error => {
       logger.warn('SESSION', 'Conversation observation skipped after an error', { sessionId: sessionDbId },
         error instanceof Error ? error : new Error(String(error)));

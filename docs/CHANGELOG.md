@@ -4,6 +4,162 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Connect Claude-Mem to another app without leaving the chat
+
+- **One line draws the connect card inside a chat.** Paste it into any chat that can draw a widget: `<script src="https://unpkg.com/claude-mem/connect.js"></script>`. Pick your app and press one button.
+- Claude, Cursor and VS Code open with everything filled in. ChatGPT, Gemini, Grok and Perplexity get the address copied and open at the right page. Apps on your computer get one command to copy.
+- The card follows the chat's light or dark colors. It sends nothing anywhere and holds no codes or keys. [How to use it](https://docs.claude-mem.ai/usage/connect-card) (#8540)
+
+### Recent facts stay in new sessions
+
+- When the startup context runs over its limit, the newest facts now stay in. Going over by one character used to drop them all. (#8541, thanks @Screddyice)
+
+### Notes land where the work happened
+
+- Resume a Claude Code conversation from a worktree, and its notes go to that worktree's project. (#8537, thanks @GGGODLIN)
+- A timeline with a date range now starts from a note inside that range. (#8535, thanks @fireheartjerry)
+
+### Privacy
+
+- Folders in `CLAUDE_MEM_EXCLUDED_PROJECTS` are left out when the setting is written as a list, not only as comma-separated text. (#8536, thanks @Aman4563)
+
+### Faster file history
+
+- Looking up what happened to a file reads far less from the database when it has a long history. (#8542, thanks @ramizwebti)
+
+### Flatkey
+
+- The setup page and the key hint now show the right key prefix. (#8538, #8539, thanks @AM-young-fun)
+
+## [18.2.0] - 2026-12-30
+
+### More Macs finish updating
+
+- **Updates carry on when Claude Code refreshes another plugin.** Until now, a refresh in the middle of an update made Claude-Mem stop and stay on the old version.
+- **A Mac that goes to sleep during an update gets its full time when it wakes.** The time asleep no longer counts. (#8520)
+
+If your Mac stayed on an older version, it gets another try with 18.2.0. You don't have to do anything.
+
+### Send a story's film to my-space.ai
+
+- When you share a story from `/me`, you can watch its film there and choose whether it goes along. The switch starts on for "As it is" and off for "Cleaned", because names inside a film can't be taken out. (#8519)
+- Longer films now stay under my-space.ai's 50 MB.
+- **Thank you, Mr omi.** The way these films tell a story is inspired by [Claude Animated Shorts](https://github.com/mromidev/claude-animated-shorts), a free skill by Mr omi (MIT license).
+
+### Fewer missed notes on Windows
+
+- The hook now waits up to a second for the worker on Windows, so busy PCs skip far fewer notes. (#8511, thanks @nanami7777777, and @AlexanderKrum666 for measuring it in #8509)
+
+### Endless Mode in the wire gateway
+
+- After `/rewind`, the model sees the turn you kept, not the one you took back. (#8524, thanks @GGGODLIN)
+- `CLAUDE.md` rules stay in the conversation when a running turn is folded. (#8525, thanks @GGGODLIN)
+
+### Privacy
+
+- Private tags and secrets are removed from notes saved through the server's `observation_add` and its Postgres memories. (#8529, thanks @Ethan-Wang-dev)
+
+### Notes stay in the right project and branch
+
+- Codex: when a session moves to another project, its corrections, summaries and repeated notes stay with the project they belong to. (#8518, #8483, #8469, thanks @JennyMa11)
+- OpenClaw: tool records stay in the agent's own project, and two separate "continue" messages count as two. (#8496, #8472, thanks @JennyMa11)
+- OpenClaw: a blocked request no longer picks up the previous answer. (#8489, thanks @JennyMa11)
+- Hermes: remote sessions stay in the workspace they name. (#8487, thanks @JennyMa11)
+- Cursor, Grok Build and Windsurf rules, and folder `CLAUDE.md` files, leave out notes from branches you haven't merged. (#8493, thanks @JennyMa11; #8495, thanks @ningy904-debug)
+- A worktree made from a submodule keeps its own memory. (#8500, thanks @JennyMa11)
+- An MCP session goes back to its default folder when its project is removed. (#8522, thanks @Ethan-Wang-dev)
+
+### Search and code reading
+
+- Quoted file names with spaces stay together, and `%`, `_` and `\` count when ranking titles that mix scripts. (#8512, thanks @WongTsunhei; #8501, thanks @liugedragon)
+- Short numeric dates are read as timestamps, and long result lists format their times faster. (#8477, #8508, thanks @liugedragon)
+- Whole words are found next to Chinese or Japanese text, and the best match stays on top when two notes cite the same event. (#8516, #8507, thanks @JennyMa11)
+- Swift, Kotlin and Scala functions that share a name are listed with their parameters. (#8523, thanks @GGGODLIN)
+- TypeScript declarations that share a name with an interface are no longer dropped, and generic Go methods are found by their plain name. (#8468, thanks @Ethan-Wang-dev; #8467, thanks @liugedragon)
+- Lookups keep working with ripgrep's column options. (#8490, thanks @liugedragon)
+
+### Viewer and My Work
+
+- On phones, the project picker opens on screen. (#8517, thanks @liugedragon)
+- The project picker keeps your highlighted project when the list refreshes, and sessions can be found by the name they show. (#8502, #8482, thanks @liugedragon)
+- Pasting `#6809` finds that record only, not `#68090`. (#8492, thanks @ramizwebti)
+- Jumping to a day shows its first record, and the date range closes when you click outside it. (#8474, #8515, thanks @liugedragon)
+- The settings leave prompt goes away when you undo your last edit, copy messages match what you copied, and the context preview counts only real notes. (#8491, #8510, #8494, thanks @liugedragon)
+- My Work keeps code in request titles as written, and "Show 10 more" moves to the first new request. (#8505, #8486, thanks @liugedragon)
+- Older records with dates saved in seconds show the right day. (#8531, #8532, #8530, thanks @shuhuNB515; #8503, thanks @WongTsunhei)
+
+### Other fixes
+
+- Skipped tools can be written as a list in settings. (#8471, thanks @rtmalikian)
+- OpenAI-compatible providers use all three fallback tries. (#8484, thanks @Ethan-Wang-dev)
+- Cloud sync keeps its pause and waiting time after a failed check. (#8479, thanks @Ethan-Wang-dev)
+- Top of mind learns missing how-to steps from live sessions, as intended. The setting is "Learn missing how-to steps". (#8478, thanks @Ethan-Wang-dev)
+- The search index recovers by itself after the database was busy, and helper processes that were stopped are no longer waited on. (#8533, #8528, thanks @Ethan-Wang-dev)
+- History import skips the copied opening in Codex forks. (#8476, thanks @Ethan-Wang-dev)
+- Recovery: deleting a Codex session no longer blocks recovering a Claude one, and OpenCode 2 tasks replay in order. (#8481, #8527, thanks @JennyMa11)
+- Codex gets the full handoff when there is room for it. (#8506, thanks @JennyMa11)
+- Open tasks that fit in the response are all shown. (#8485, thanks @liugedragon)
+- With title deduplication on, `if (loading)` and `if (!loading)` stay two notes. (#8499, thanks @liugedragon)
+- Folder `CLAUDE.md` files skip folders outside a sparse checkout and keep their days in order. (#8480, #8504, #8513, thanks @liugedragon)
+- Importing takes one export file at a time and says so, and Markdown exports keep every `--ids` group. (#8488, #8497, thanks @liugedragon)
+- Saved Bash previews show colored warnings. (#8498, thanks @liugedragon)
+- Goose: digests stay within their size limit, and the 2026 recap counts Goose sessions. (#8526, thanks @Afloat16; #8514, thanks @liugedragon)
+- The cost report rounds after adding up. (#8475, thanks @liugedragon)
+- `/owner-goals` tells agent-written prompts from yours when they hold Windows paths or tabs. (#8521, thanks @iskhakovzak)
+
+## [18.1.2] - 2026-12-29
+
+### Live capture keeps working with a large history
+
+18.1.1 kept the worker answering, but with a very large history it was still busy counting past turns long after your first session ended, and most new activity in that time was not saved.
+
+- **The worker no longer counts past turns by itself.** To see the count, run `npx claude-mem observer backfill-titans`.
+- **A count or backfill you start yourself now takes breaks**, so live capture can get through while it runs.
+- Thanks to @AlexanderKrum666 for testing 18.1.1 on a 2 GB history and measuring what was lost. (#8473, for #8430)
+
+If you turned off updates or went back to 18.0.1 because of this, 18.1.2 is the version to try.
+
+### Privacy
+
+- More keys and tokens are redacted: Mapbox, Mailgun, Gemini, Slack browser sessions and new GitHub App tokens. (#8425, #8426, thanks @sameerkali; #8435, #8436, #8437, thanks @SakethKarumanchi)
+- The gateway redacts passwords in URLs that have no username or contain an `@`. (#8429, thanks @Ethan-Wang-dev)
+- Cleaned stories leave out phone numbers from any country and passwords written as "is:" or "was:". (#8438, thanks @SakethKarumanchi; #8414, thanks @Ethan-Wang-dev)
+- Your public page no longer offers private sections whose heading only contains a matching word, such as "Workouts". (#8440, thanks @SakethKarumanchi)
+
+### Search and code reading
+
+- Folder searches match Windows network shares whatever the case, and paths copied from Windows work on Mac and Linux. (#8465, #8443, thanks @liugedragon)
+- Smart search keeps symbols in repositories with hundreds of files. (#8444, thanks @praffulomg)
+- `.C` and `.H` files are read as C++, and a decorated field no longer sticks to the member below it. (#8459, thanks @liugedragon; #8445, thanks @praffulomg)
+- The viewer shows the matching text for searches that mix scripts. (#8451, thanks @liugedragon)
+- The timeline rejects malformed observation IDs instead of reading them as dates. (#8446, thanks @liugedragon)
+- The repo index counts files with special names or merge conflicts correctly, and no longer repeats paths. (#8454, #8463, thanks @liugedragon; #8457, thanks @liuyinchu)
+
+### Codex, OpenClaw, Hermes and Kimi
+
+- Codex: forked conversations are archived whole, and forks, restarts and imports keep the right turn. (#8464, thanks @Ethan-Wang-dev; #8449, #8450, thanks @JennyMa11; #8422, thanks @xqnode)
+- Codex: file context works for routes that start with `+`. (#8448, thanks @liugedragon)
+- OpenClaw: agents that share a channel keep separate sessions after a restart. (#8461, thanks @JennyMa11)
+- OpenClaw: install allows conversation hooks and remembers the memory plugin it replaces, and uninstall cleans up its allow entry. (#8410, #8411, #8412, thanks @GGGODLIN)
+- OpenClaw: `/claude-mem-timeline` reads a single depth as the number of entries before. (#8428, thanks @Ethan-Wang-dev)
+- Hermes: a full queue no longer costs extra work, and late turns after a session switch are ignored. (#8452, #8453, thanks @Afloat16)
+- Kimi: lookups stay within the current turn. (#8409, thanks @GGGODLIN)
+
+### Other fixes
+
+- Top of mind: a title or a rule's place can be cleared, and importing the same file again writes nothing. (#8462, thanks @Ethan-Wang-dev)
+- Viewer: `/` no longer takes focus from an open image, session times stay distinct when clocks go back, and nested project paths stay distinct on Windows. (#8460, #8424, #8458, thanks @liugedragon)
+- My Work: finished tasks and work-state calls are credited to the right conversation and agent. (#8413, thanks @GGGODLIN; #8441, thanks @liugedragon)
+- Work view: a Chinese or Japanese request's title ends at its first sentence. (#8439, thanks @SakethKarumanchi)
+- Cost report: only the time inside the report's window counts, and merges and releases after a heredoc are found. (#8466, thanks @liugedragon; #8433, thanks @SakethKarumanchi)
+- Bug reports show session counts and installed versions again. (#8432, #8434, thanks @SakethKarumanchi)
+- Projects: the project name follows a changed git origin, and Grok Bot agents named in non-Latin scripts get their own projects. (#8447, thanks @liugedragon; #8442, thanks @amirhsi)
+- Standup no longer sees agreement that isn't there in files with Windows line endings. (#8420, thanks @liugedragon)
+- Cowork search uses the whole query when `--limit` is left out. (#8431, thanks @SakethKarumanchi)
+- Telegram messages format project names in backticks correctly, and the gateway accepts more valid YAML. (#8423, thanks @xqnode; #8427, thanks @Ethan-Wang-dev)
+
 ## [18.1.1] - 2026-12-29
 
 ### The worker keeps answering with a large history

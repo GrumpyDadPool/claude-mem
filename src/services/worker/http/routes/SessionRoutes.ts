@@ -98,6 +98,7 @@ export class SessionRoutes extends BaseRouteHandler {
   // remain fully concurrent. See ensureGeneratorRunningLocked for the actual
   // logic this now gates.
   private ensureGeneratorLocks = new Map<number, Promise<void>>();
+  private onTurnArchived?: IngestContext['onTurnArchived'];
 
   constructor(
     private sessionManager: SessionManager,
@@ -115,6 +116,10 @@ export class SessionRoutes extends BaseRouteHandler {
     super();
     this.sessionManager.setTelegramWrapupFormatter?.(this.formatTelegramWrapup);
     this.sessionManager.setConversationObserver?.(this.observeConversation);
+  }
+
+  setOnTurnArchived(listener: IngestContext['onTurnArchived']): void {
+    this.onTurnArchived = listener;
   }
 
   /**
@@ -874,6 +879,7 @@ export class SessionRoutes extends BaseRouteHandler {
     tool_response: z.unknown().optional(),
     cwd: z.string().optional(),
     agentId: z.string().optional(),
+    turnProject: z.string().min(1).max(1024).optional().catch(undefined),
     agentType: z.string().optional(),
     platformSource: z.string().optional(),
     tool_use_id: z.string().optional(),
@@ -895,6 +901,7 @@ export class SessionRoutes extends BaseRouteHandler {
     observedModel: z.string().min(1).max(200).optional(),
     observedBilling: z.string().min(1).max(40).optional(),
     observerClaudeConfigDir: z.string().min(1).max(4096).nullable().optional(),
+    turnProject: z.string().min(1).max(1024).optional().catch(undefined),
     // The checkout, from hosts that cannot check exclusions themselves.
     cwd: z.string().optional(),
   }).passthrough();
@@ -936,6 +943,7 @@ export class SessionRoutes extends BaseRouteHandler {
       toolInput: tool_input,
       toolResponse: tool_response,
       cwd,
+      turnProject: req.body.turnProject,
       platformSource,
       telemetryPlatformSource: typeof req.body.telemetryPlatformSource === 'string'
         ? req.body.telemetryPlatformSource : SessionRoutes.rawPlatformSourceFromRequest(req) ?? 'unknown',
@@ -981,6 +989,7 @@ export class SessionRoutes extends BaseRouteHandler {
       observedBilling,
       observerClaudeConfigDir: SessionRoutes.observerClaudeConfigDirFromBody(req.body),
       cwd,
+      turnProject: req.body.turnProject,
       branch: req.body.branch,
       commitSha: req.body.commitSha,
     }, this.ingestDeps());
@@ -1013,6 +1022,7 @@ export class SessionRoutes extends BaseRouteHandler {
       completionHandler: this.completionHandler,
       hasPendingGeneratorStart: (sessionDbId) => this.hasPendingGeneratorStart(sessionDbId),
       ensureGeneratorRunning: (sessionDbId, source) => this.ensureGeneratorRunning(sessionDbId, source),
+      onTurnArchived: this.onTurnArchived,
     };
   }
 
