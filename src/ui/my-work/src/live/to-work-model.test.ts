@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { AGENT_TOOL_NAME } from '../../../../shared/agent-platform.ts'
 import { assertConsistentRequest, EVIDENCE_KINDS } from '../data.ts'
 import { NEXT_STEP_NOT_RECORDED, NO_WORK_YET, UNNAMED_TOOL, cleanText, conversationToolWords, evidenceShown, nextStepShown, recordedStart, recordedTaskName, recordedWorkstreamTitle, toWorkModel } from './to-work-model.ts'
 import type { WorkViewHumanRequest, WorkViewItem, WorkViewSnapshot } from './work-view-api-types.ts'
@@ -88,7 +89,7 @@ for (const url of SNAPSHOT_FILES) {
   test(`${name}: agents, devices and the unlinked count come from the snapshot`, () => {
     assert.deepEqual(model.devices.map((device) => device.id), ['this-computer'])
     for (const request of model.requests) assert.ok(model.agents.some((agent) => agent.id === request.agentId))
-    for (const agent of model.agents) assert.ok(['claude', 'codex', 'gemini', 'other'].includes(agent.tool))
+    for (const agent of model.agents) assert.ok(Object.hasOwn(AGENT_TOOL_NAME, agent.tool))
     assert.equal(model.unlinkedWorkCount, snapshot.unlinkedWork.length)
   })
 }
@@ -561,6 +562,21 @@ test('two sessions in one folder carry the start of their sessions, and only the
   assert.deepEqual(sessions, { one: 'f75ded15', two: '30809f06', elsewhere: null, sub: null })
 })
 
+test('By agent uses session endings only where distinct Codex sessions would still read alike', () => {
+  const agent = (id: string, project: string, contentSessionId: string) =>
+    ({ id, label: 'Codex', platformSource: 'codex', sessionTitle: null, project, contentSessionId })
+  const first = '01a201cd-0011-778a-b928-3dc3a1b2c3d4'
+  const second = '01a201cd-793a-7520-9a24-36b7f8e7d6c5'
+  const later = '01a20200-cc00-7218-b3de-738d33c554f9'
+  const elsewhere = '01a201cd-8464-7037-8000-555d443336ef'
+  const { agents } = toWorkModel({ ...baseSnapshot, humanRequests: [], agents: [
+    agent('one', '/work/atlas', first), agent('two', '/work/atlas', second), agent('three', '/work/atlas', later),
+    // The same start under a different heading, and the same session seen twice, do not need endings.
+    agent('four', '/work/luna', elsewhere), agent('five', '/work/luna', elsewhere),
+  ] }, snapshotTime(baseSnapshot))
+  assert.deepEqual(agents.map((entry) => entry.sessionShortId), ['…a1b2c3d4', '…f8e7d6c5', '01a20200', '01a201cd', '01a201cd'])
+})
+
 test('a bucket copy keeps its deliverable mark for the front of the card; other products carry none, and a gone copy is left out', async () => {
   const { isCardDeliverable } = await import('../lib/deliverables.ts')
   const { request } = mapOne({ workProduct: [
@@ -662,6 +678,16 @@ test('recorded observations without work-state items do not claim no agent work 
   const raw: WorkViewHumanRequest = { ...syntheticRequest(), activity: [{ id: 'observation-42', kind: 'observation', title: 'Cards built', detail: 'Ready for review', atEpoch: Date.parse('2026-10-21T12:00:00Z'), url: '/api/work-view/evidence/observation/42' }] }
   const model = toWorkModel(snapshotWith([raw]), Date.parse('2026-10-22T12:00:00Z'))
   assert.deepEqual(model.requests[0].next, { who: 'bot', missing: 'not-recorded' })
+})
+
+test('a request keeps both sides of comparisons in its activity while stripping markup', () => {
+  const at = Date.parse('2026-10-21T12:00:00Z')
+  const activity: WorkViewHumanRequest['activity'] = [{
+    id: 'work-state-7', kind: 'work-state', title: 'Retry if errors < 5 and latency > 50 ms',
+    detail: '<strong>Skip</strong> if x<min && y>max, or count<=2', atEpoch: at, url: '/api/work-view/evidence/work-state/7',
+  }]
+  const [request] = toWorkModel(snapshotWith([{ ...syntheticRequest(), activity }]), at).requests
+  assert.equal(request.granular[0].text, 'Retry if errors < 5 and latency > 50 ms: Skip if x<min && y>max, or count<=2')
 })
 
 test('a request names the conversation its newest record was written in, read before records with no words are left out (design pass Phase 9)', () => {
@@ -889,4 +915,20 @@ test('cleanText keeps whole code points when there is no word boundary to cut at
 test('cleanText still cuts at a word boundary, and leaves text within the limit alone', () => {
   assert.equal(cleanText(`${'word '.repeat(40)}tail`, 30), 'word word word word word…')
   assert.equal(cleanText('Ship the retry fix', 140), 'Ship the retry fix')
+})
+
+test('ChatGPT, Grok Bot and Cursor keep their own identities in work and conversations', () => {
+  const platforms = ['chatgpt', 'grok-bot', 'cursor', 'GrokBot', 'ChatGPT Work', 'Cursor IDE', 'codex', 'grok-build', 'cursor-proxy']
+  const raw = syntheticRequest()
+  raw.conversationKeys = platforms.map(platform => JSON.stringify(['conversation', platform, 'session']))
+  const agents = platforms.map(platform => ({
+    id: platform, label: 'A custom title', platformSource: platform, sessionTitle: null, project: 'project', contentSessionId: 'session',
+  }))
+  raw.agentIds = ['chatgpt']
+  const model = toWorkModel(snapshotWith([raw], { agents }), Date.now())
+  assert.deepEqual(model.agents.map(agent => agent.tool),
+    ['chatgpt', 'grok-bot', 'cursor', 'grok-bot', 'chatgpt', 'cursor', 'codex', 'other', 'other'])
+  assert.deepEqual(model.requests[0].conversations.map(item => item.tool),
+    ['ChatGPT', 'Grok Bot', 'Cursor', 'Grok Bot', 'ChatGPT', 'Cursor', 'Codex', UNNAMED_TOOL, UNNAMED_TOOL])
+  assert.equal(model.agents[0].name, 'A custom title')
 })

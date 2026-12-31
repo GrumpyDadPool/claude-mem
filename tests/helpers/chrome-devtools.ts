@@ -13,6 +13,18 @@ import { withViewerThemePrePaintScript } from '../../src/ui/viewer/utils/theme-p
 
 const MAC_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
+function installedChrome(): string | null {
+  if (process.platform === 'win32') {
+    for (const root of [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA]) {
+      if (!root) continue;
+      const executable = join(root, 'Google', 'Chrome', 'Application', 'chrome.exe');
+      if (existsSync(executable)) return executable;
+    }
+    return null;
+  }
+  return existsSync(MAC_CHROME) ? MAC_CHROME : null;
+}
+
 /**
  * Browser tests launch a real Chrome per file (71 files on 2026-11-30), which on a developer's Mac opens the
  * installed Google Chrome over and over during a full `bun test tests`. They run in CI, which sets `CI`, and
@@ -21,7 +33,7 @@ const MAC_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome
 const browserTestsRequested = Boolean(process.env.CI) || process.env.CLAUDE_MEM_BROWSER_TESTS === '1';
 
 export const chromeExecutablePath: string | null = browserTestsRequested
-  ? Bun.which('google-chrome') ?? Bun.which('chromium') ?? (existsSync(MAC_CHROME) ? MAC_CHROME : null)
+  ? Bun.which('google-chrome') ?? Bun.which('chromium') ?? installedChrome()
   : null;
 
 export const REPOSITORY_ROOT = resolve(import.meta.dir, '../..');
@@ -51,13 +63,13 @@ const esbuildBinary = createRequire(import.meta.url).resolve(
 /**
  * Bundles TSX fixture source (resolved from the repository root) into one
  * browser IIFE. The one-shot compiler exits before Chrome starts, so no shared
- * esbuild service handle stays alive while the browser runs. A fixture that
- * mounts a whole page passes `extraEsbuildArguments` for the page's own asset
- * imports (for example `--loader:.webp=empty`).
+ * esbuild service handle stays alive while the browser runs. Shared agent marks
+ * ship inline. Pages can override individual asset loaders through
+ * `extraEsbuildArguments` (for example `--loader:.webp=empty`).
  */
 export function compileBrowserFixture(fixtureSource: string, extraEsbuildArguments: readonly string[] = []): string {
   return execFileSync(esbuildBinary, [
-    '--bundle', '--loader=tsx', '--platform=browser', '--format=iife',
+    '--bundle', '--loader=tsx', '--loader:.webp=dataurl', '--platform=browser', '--format=iife',
     '--define:process.env.NODE_ENV="production"', '--log-level=error', ...extraEsbuildArguments,
   ], { cwd: REPOSITORY_ROOT, input: fixtureSource, encoding: 'utf8', timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
 }

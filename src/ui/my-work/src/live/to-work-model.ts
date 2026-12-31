@@ -1,7 +1,8 @@
 // The one pure mapper from a WorkViewSnapshot (local worker today, cmem.ai later) to the WorkModel the screens use.
 // It follows the plan's mapping table. Where the snapshot has no value, the field takes the table's "missing" value;
 // nothing is estimated or made up (spec §12). Relative imports with .ts extensions so `node --test` can load it.
-import { assertConsistentRequest, EVIDENCE_KINDS, type WorkProductKind, type Agent, type AgentTool, type CurrentPeriod, type Device, type EvidenceKind, type NextStep, type NextStepMissing, type PastPeriod, type Request, type SkillRun } from '../data.ts'
+import { assertConsistentRequest, EVIDENCE_KINDS, type WorkProductKind, type Agent, type CurrentPeriod, type Device, type EvidenceKind, type NextStep, type NextStepMissing, type PastPeriod, type Request, type SkillRun } from '../data.ts'
+import { AGENT_TOOL_NAME, agentTool } from '../../../../shared/agent-platform.ts'
 import { createFocusAreaResolver, toFocusModel, type MinedGoalItem } from './to-focus-model.ts'
 import { currentOwnerMove, isCompletedItemStatus, normalizeRequestStatus, presentStatus, reviewIsNewerThanLifecycle, STALE_AFTER_MS, type NormalizedStatus } from './status-normalization.ts'
 import type { MappedWorkModel, RequestReadError, TeamBoardMemberColumn, TeamBoardSnapshot } from './work-data-source.ts'
@@ -134,8 +135,6 @@ export function nextStepShown(next: Partial<NextStep> | null | undefined): Shown
   }
   return { kind: 'step', who, step: next?.kind === 'unblock' ? 'unblock' : 'recorded', text }
 }
-const KNOWN_TOOLS: AgentTool[] = ['claude', 'codex', 'gemini']
-const PLATFORM_LABEL: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini' }
 /**
  * The tool a conversation names when its platform has no name of its own above: the catalog word "Agent". A tool's
  * own name is a name and shows as written; this word the screens say in the reader's language (conversationToolWords).
@@ -204,7 +203,8 @@ export function cleanText(value: unknown, max = 150): string {
   const text = value
     .replace(/<(environment_context|instructions|system-reminder|INSTRUCTIONS|AGENTS)[\s\S]*?<\/\1>/gi, ' ')
     .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/<[^>]*>/g, ' ')
+    // A tag name ends at the closing bracket or an attribute. Keep comparisons like x < 5 and x<min && y>max.
+    .replace(/<(?:[!?]|\/?[a-z][\w:.-]*(?=\s*\/?>|\s+[\w:-]))[^<>]*>/gi, ' ')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1')
     .replace(/^#+\s*/gm, '').replace(/\s+/g, ' ').trim()
@@ -274,11 +274,11 @@ function recordedConversation(key: string | null | undefined): { latestRecordCon
 /**
  * One agent as the screens show it. A subagent carries its recorded status (which is what marks it as one, data.ts
  * isSubagent), its stop's time, its parent where the recorded session links them, and the short task title its
- * launch recorded (`launch.description`; never `launch.prompt`, the whole task text). A main agent's session start is
+ * launch recorded (`launch.description`; never `launch.prompt`, the whole task text). A main agent's short session id is
  * added by toWorkModel only where two main agents would read the same (sessionsThatTellAgentsApart).
  */
 export function toAgent(agent: WorkViewAgent, parentId?: string): Agent {
-  const tool = KNOWN_TOOLS.includes(agent.platformSource as AgentTool) ? agent.platformSource as AgentTool : 'other'
+  const tool = agentTool(agent.platformSource)
   const mapped: Agent = { id: agent.id, tool, name: agent.label, role: agent.sessionTitle ?? lastPathSegment(agent.project) ?? RECORDED_SESSION_ROLE, deviceId: THIS_COMPUTER.id }
   if (!agent.isSubagent) return mapped
   const finished = agent.presence?.status === 'finished'
@@ -296,27 +296,39 @@ export function toAgent(agent: WorkViewAgent, parentId?: string): Agent {
 }
 
 /**
- * How much of a session id tells two sessions apart: its first 8 characters, a UUID's first block, as a conversation
- * with no title is named ("Conversation 1a2b3c4d", toRequest). Only the short form rides the overview, which has a
- * 300 KiB budget for 140 requests (docs/development/viewer-sync-recovery.md).
+ * By agent and Conversation show the first eight characters, or "…" and the last eight when two sessions share
+ * their start. Codex's time-ordered UUIDs (version 7) share their first eight within the same 65.5-second window.
+ * Their last eight, like Claude Code's, are random. Only the short form rides the overview.
  */
-const SESSION_SHORT_ID_CHARS = 8
+const SESSION_ID_END = /.{8}$/
+export const shortSessionId = (sessionId: string, sharesStart: boolean) =>
+  sharesStart ? `…${sessionId.match(SESSION_ID_END)?.[0] ?? sessionId}` : sessionId.slice(0, 8)
 
 /**
- * The start of each main agent's session, by agent id, for the main agents whose card would read the same as another's:
+ * A short session id, by agent id, for the main agents whose card would read the same as another's:
  * the same name and role on the same machine (several sessions in one folder; By agent's card header shows those).
  * Every other agent gets none, so the overview carries the fact only where it tells cards apart.
  */
 export function sessionsThatTellAgentsApart(raw: WorkViewAgent[], mapped: Agent[]): Map<string, string> {
-  const headerOf = (agent: Agent) => JSON.stringify([agent.name, agent.role, agent.deviceId])
+  const headerOf = (agent: Agent, start?: string) => JSON.stringify([agent.name, agent.role, agent.deviceId, start])
   const mains = mapped.filter((agent) => agent.status === undefined)
   const counts = new Map<string, number>()
   for (const agent of mains) counts.set(headerOf(agent), (counts.get(headerOf(agent)) ?? 0) + 1)
   const sessions = new Map(raw.map((agent) => [agent.id, agent.contentSessionId]))
-  const shortIds = new Map<string, string>()
+  // Among cards that need a session, group the ones that still read alike with its first eight characters.
+  const byStart = new Map<string, Map<string, string>>()
   for (const agent of mains) {
     const session = sessions.get(agent.id)
-    if (counts.get(headerOf(agent))! > 1 && session) shortIds.set(agent.id, session.slice(0, SESSION_SHORT_ID_CHARS))
+    if (!session || counts.get(headerOf(agent))! < 2) continue
+    const key = headerOf(agent, shortSessionId(session, false))
+    const group = byStart.get(key) ?? new Map<string, string>()
+    group.set(agent.id, session)
+    byStart.set(key, group)
+  }
+  const shortIds = new Map<string, string>()
+  for (const group of byStart.values()) {
+    const sharesStart = new Set(group.values()).size > 1
+    for (const [id, session] of group) shortIds.set(id, shortSessionId(session, sharesStart))
   }
   return shortIds
 }
@@ -500,7 +512,7 @@ function toRequest(raw: WorkViewHumanRequest, agents: WorkViewAgent[], now: numb
       const [, platform, sessionId] = parseRecordKey(key)
       const session = agents.find((agent) => agent.platformSource === platform && agent.contentSessionId === sessionId && agent.sessionTitle)
       return {
-        tool: PLATFORM_LABEL[platform] ?? UNNAMED_TOOL,
+        tool: AGENT_TOOL_NAME[agentTool(platform)] ?? UNNAMED_TOOL,
         at: key === raw.id && raw.original.atEpoch ? formatDateTime(raw.original.atEpoch) : TIME_NOT_RECORDED,
         ...(key === raw.id && raw.original.atEpoch ? { atIso: isoOf(raw.original.atEpoch) } : {}),
         // Its session's own title, or null when none is recorded: the screens word that ("{tool} conversation", R2).

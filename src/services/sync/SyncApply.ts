@@ -173,6 +173,7 @@ import type { Database } from 'bun:sqlite';
 import { logger } from '../../utils/logger.js';
 import { epochMs } from '../../shared/epoch-ms.js';
 import { DEFAULT_PLATFORM_SOURCE, normalizePlatformSource } from '../../shared/platform-source.js';
+import { projectObservationProvenance } from '../../shared/observation-provenance.js';
 import { replaceObservationFileIndex } from '../sqlite/observations/files.js';
 import { hasTranscriptArchive } from '../sqlite/transcript-archive.js';
 import { asMs } from '../telemetry/common.js';
@@ -424,6 +425,25 @@ function fieldNumber(op: SyncOp, obj: Record<string, unknown>, key: string): num
   if (v === undefined || v === null) return null;
   if (typeof v === 'number' && Number.isFinite(v)) return v;
   throw invalidOp(op, `field ${key} must be a finite number, got ${typeof v}`);
+}
+
+/**
+ * A JS Date holds ±8.64e15 ms. A canonical epoch is a safe integer (up to
+ * 2^53 - 1), so a value past that range passes validation and then makes
+ * `new Date(x).toISOString()` throw a RangeError — not an "unapplicable op"
+ * error, so the whole batch (cursor included) rolled back forever and the
+ * pull wedged on that op. Treat it as a malformed op instead.
+ */
+function assertEpochInDateRange(op: SyncOp, key: string, epoch: number): number {
+  if (Number.isNaN(new Date(epochMs(epoch)).getTime())) {
+    throw invalidOp(op, `field ${key} (${epoch}) is outside the representable date range`);
+  }
+  return epoch;
+}
+
+function fieldEpoch(op: SyncOp, obj: Record<string, unknown>, key: string): number | null {
+  const v = fieldNumber(op, obj, key);
+  return v === null ? null : assertEpochInDateRange(op, key, v);
 }
 
 // Legacy rows can store seconds. Keep the synced epoch in its original units.
@@ -1202,7 +1222,7 @@ export class SyncApply {
       fieldString(op, body, 'memory_session_id'),
       fieldString(op, body, 'content_session_id'),
       fieldString(op, body, 'platform_source'),
-      fieldNumber(op, body, 'created_at_epoch'),
+      fieldEpoch(op, body, 'created_at_epoch'),
     )) return 'stale';
     switch (op.kind) {
       case 'observation':
@@ -1255,7 +1275,7 @@ export class SyncApply {
     const project = fieldString(op, body, 'project');
     const listName = fieldString(op, body, 'list_name');
     const fields = fieldString(op, body, 'fields');
-    const createdAtEpoch = fieldNumber(op, body, 'created_at_epoch');
+    const createdAtEpoch = fieldEpoch(op, body, 'created_at_epoch');
     if (!project || !listName || fields === null || createdAtEpoch === null) {
       throw invalidOp(op, 'work_state body requires project, list_name, fields, created_at_epoch');
     }
@@ -1498,18 +1518,21 @@ export class SyncApply {
     const memorySessionId = fieldString(op, body, 'memory_session_id');
     const project = fieldString(op, body, 'project');
     const type = fieldString(op, body, 'type');
-    const createdAtEpoch = fieldNumber(op, body, 'created_at_epoch');
+    const createdAtEpoch = fieldEpoch(op, body, 'created_at_epoch');
     if (!memorySessionId || !project || !type || createdAtEpoch === null) {
       throw invalidOp(op, 'observation body requires memory_session_id, project, type, created_at_epoch');
     }
     const createdAt = fieldString(op, body, 'created_at') ?? isoFromEpoch(createdAtEpoch);
 
+    // Observation-only saves have no prompt to establish the platform of a new replica session.
+    // Leave existing session identities alone, including sessions owned by a local client.
+    const platformSource = projectObservationProvenance({ metadata: body.metadata }).provenance?.platformSource;
     const existing = nativeId === undefined
       ? this.findByOrigin('observations', op.origin_device, op.origin_id)
       : this.findNativeRow('observations', nativeId);
     if (existing) {
       if (compareCanonicalDecimals(op.rev, existing.sync_rev) <= 0) return 'stale';
-      this.ensureSessionForMemoryId(memorySessionId, project, createdAtEpoch); // FK holds even if the body re-homed the row
+      this.ensureSessionForMemoryId(memorySessionId, project, createdAtEpoch, undefined, platformSource); // FK holds even if the body re-homed the row
       this.db.prepare(`
         UPDATE observations SET
           memory_session_id = ?, project = ?, text = ?, type = ?, title = ?, subtitle = ?,
@@ -1534,7 +1557,7 @@ export class SyncApply {
       return 'applied';
     }
 
-    this.ensureSessionForMemoryId(memorySessionId, project, createdAtEpoch);
+    this.ensureSessionForMemoryId(memorySessionId, project, createdAtEpoch, undefined, platformSource);
     // synced_at is pre-stamped (NEVER NULL on an applied row) — the push
     // drain's WHERE synced_at IS NULL structurally cannot re-push this row.
     // ON CONFLICT on the content-hash identity (migration v29): identical
@@ -1576,7 +1599,7 @@ export class SyncApply {
     body = redactInboundFields(body, SUMMARY_TEXT_FIELDS);
     const memorySessionId = fieldString(op, body, 'memory_session_id');
     const project = fieldString(op, body, 'project');
-    const createdAtEpoch = fieldNumber(op, body, 'created_at_epoch');
+    const createdAtEpoch = fieldEpoch(op, body, 'created_at_epoch');
     if (!memorySessionId || !project || createdAtEpoch === null) {
       throw invalidOp(op, 'summary body requires memory_session_id, project, created_at_epoch');
     }
@@ -1662,7 +1685,7 @@ export class SyncApply {
     const contentSessionId = fieldString(op, body, 'content_session_id');
     const promptNumber = fieldNumber(op, body, 'prompt_number');
     const promptText = fieldString(op, body, 'prompt_text');
-    const createdAtEpoch = fieldNumber(op, body, 'created_at_epoch');
+    const createdAtEpoch = fieldEpoch(op, body, 'created_at_epoch');
     if (!contentSessionId || promptNumber === null || promptText === null || createdAtEpoch === null) {
       throw invalidOp(op, 'prompt body requires content_session_id, prompt_number, prompt_text, created_at_epoch');
     }
@@ -1836,7 +1859,7 @@ export class SyncApply {
     const sessionDbId = this.ensureSessionForMemoryId(
       memorySessionId,
       (fields && fieldString(op, fields, 'project')) ?? 'unknown',
-      op.server_ts,
+      assertEpochInDateRange(op, 'server_ts', op.server_ts),
       fields ? fieldString(op, fields, 'content_session_id') : null,
       fields ? fieldString(op, fields, 'platform_source') : null,
     );

@@ -114,7 +114,8 @@ export function readAgentRecords(database, { observationLimit = 300, summaryLimi
   for (const observation of observations) if (mediaById.has(observation.id)) observation.media = mediaById.get(observation.id);
   const summaries = safeRead(database, `SELECT id, project, memory_session_id, prompt_number, request, completed, next_steps, ${createdMs} AS created_at_epoch
     FROM session_summaries ORDER BY created_at_epoch DESC, id DESC LIMIT ?`, [summaryLimit]);
-  const { productCalls, productObservations, productDeliverables } = readProductRecords((sql, params) => safeRead(database, sql, params), workSinceEpoch, 2000, { database });
+  // A product can predate every work-state update, so read them for as long as their request can be shown.
+  const { productCalls, productObservations, productDeliverables } = readProductRecords((sql, params) => safeRead(database, sql, params), Math.min(workSinceEpoch, now - REQUEST_WINDOW_MS), 2000, { database });
   const ids = [...new Set([...calls, ...productCalls].map((call) => call.session_db_id).filter((id) => id != null))];
   const memoryIds = [...new Set([...observations, ...summaries, ...productObservations].map((row) => row.memory_session_id).filter(Boolean))];
   const predicates = [], args = [];
@@ -378,8 +379,8 @@ export function buildAgentView(state, records, { now = Date.now(), workLimit = 2
     return null;
   }
 
-  function addActivity(group, entry) {
-    group.lastActivityEpoch = Math.max(group.lastActivityEpoch, entry.atEpoch ?? 0);
+  function addActivity(group, entry, agentEpoch = entry.atEpoch) {
+    group.lastActivityEpoch = Math.max(group.lastActivityEpoch, agentEpoch ?? 0);
     group.activity.push(entry);
     activity.push({ ...entry, agentGroupId: group.id });
   }
@@ -452,7 +453,12 @@ export function buildAgentView(state, records, { now = Date.now(), workLimit = 2
     // no call links it, and when only an older write links one: the group is credited to that older write's session
     // (`latest-linked-update-author` above), but this row is the newest write, which that session may not have made.
     const writtenIn = session && event && linkedEvent?.id === event.id ? conversationKey(session) : null;
-    addActivity(group, { id: `work-state:${event?.id ?? item.latestEntryId}`, requestKey, conversationKey: writtenIn, kind: 'work-state', title: entry.title, detail: outcome?.text ?? progress?.text ?? next?.text ?? null, project: entry.project, at: entry.lastUpdateAt, atEpoch: entry.lastUpdateEpoch, sourceRef: entry.sourceRefs[0], url: entry.url });
+    // Keep the newest update on the timeline. Only the linked write is evidence of activity by this agent.
+    addActivity(group, {
+      id: `work-state:${event?.id ?? item.latestEntryId}`, requestKey, conversationKey: writtenIn, kind: 'work-state',
+      title: entry.title, detail: outcome?.text ?? progress?.text ?? next?.text ?? null, project: entry.project,
+      at: entry.lastUpdateAt, atEpoch: entry.lastUpdateEpoch, sourceRef: entry.sourceRefs[0], url: entry.url,
+    }, linkedEvent?.atEpoch);
   }
 
   const observationBuckets = new Map();

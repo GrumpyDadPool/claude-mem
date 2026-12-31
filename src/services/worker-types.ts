@@ -1,3 +1,4 @@
+import type { ObservationProvenance } from '../shared/observation-provenance.js';
 import type { MediaManifest } from '../shared/media-contract.js';
 
 import type { Response } from 'express';
@@ -20,6 +21,8 @@ export interface ConversationMessage {
 export type SessionModeSource = 'project' | 'gstack';
 
 export interface ActiveSession {
+  /** Observer context can carry earlier app results into an ordinary edit. */
+  teamFilingBlocked?: boolean;
   sessionDbId: number;
   contentSessionId: string;      
   memorySessionId: string | null; 
@@ -320,6 +323,7 @@ export interface ActiveSession {
 }
 
 export interface PendingMessage {
+  mcpToolName?: string;
   /** Captured project, frozen before a live session can change checkout. */
   captureProject?: string;
   /** Privacy-checked at ingest, before a newer prompt can replace session.userPrompt. */
@@ -334,6 +338,8 @@ export interface PendingMessage {
   prompt_number?: number;
   cwd?: string;
   last_assistant_message?: string;
+  /** Observed host model explicitly reported by this Stop, when available. */
+  observedModel?: string;
   agentId?: string;
   agentType?: string;
   toolUseId?: string;
@@ -349,6 +355,7 @@ export interface PendingMessageWithId extends PendingMessage {
 }
 
 export interface ObservationData {
+  mcpToolName?: string;
   captureProject?: string;
   userRequest?: string;
   mediaRefs?: MediaAttachmentRef[];
@@ -390,6 +397,7 @@ export interface ViewerSettings {
 }
 
 export interface Observation {
+  provenance?: ObservationProvenance;
   id: number;
   memory_session_id: string;
   content_session_id: string;

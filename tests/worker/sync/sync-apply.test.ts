@@ -156,6 +156,23 @@ describe('SyncApply', () => {
     db.close();
   });
 
+  it('uses an observation’s explicit source for a new replica session without relabelling native sessions', () => {
+    const metadata = JSON.stringify({ platformSource: 'Skydive', cmem_provenance_v1: { producer: 'Skydive', transport: 'Shortcuts' } });
+    const body = obsBody({ metadata, generated_by_model: 'fixture-model' });
+    const apply = makeApply();
+    expect(apply.applyOps([
+      op(1, 'observation', '11', body),
+      op(2, 'observation', '12', { ...body, memory_session_id: 'mem-1' }),
+    ]).applied).toBe(2);
+    const session = db.prepare('SELECT platform_source FROM sdk_sessions WHERE memory_session_id = ?');
+    expect(session.get('mem-remote-1')).toEqual({ platform_source: 'skydive' });
+    expect(session.get('mem-1')).toEqual({ platform_source: 'claude' });
+    const search = new SessionSearch(db);
+    const [row] = search.searchObservations('remote', { platformSource: 'skydive' });
+    expect(row.provenance).toEqual({ platformSource: 'skydive', producer: 'Skydive', transport: 'Shortcuts', model: 'fixture-model' });
+    expect(row).not.toHaveProperty('metadata');
+  });
+
   it('announces committed search document changes without scanning on work-state or session-title changes', () => {
     const notify = mock(() => expect(db.inTransaction).toBe(false));
     const apply = new SyncApply(db, { deviceId: SELF, onSearchDocumentsChanged: notify });
@@ -547,6 +564,27 @@ describe('SyncApply', () => {
       SELECT seq, kind, origin_local_id, reason, raw_body FROM sync_pull_quarantine ORDER BY id
     `).all() as Array<{ seq: string; kind: string | null; origin_local_id: string | null; reason: string; raw_body: string }>;
   }
+
+  it('sets aside an op whose timestamp is outside the JS Date range instead of wedging the pull', () => {
+    const apply = makeApply();
+    // 8.64e15 is the largest epoch a JS Date can hold; this value is a safe
+    // integer, so validation lets it through, then new Date(x).toISOString()
+    // throws a RangeError (not an "unapplicable op" error) and the batch —
+    // cursor included — rolled back forever.
+    const outOfRange = 8_640_000_000_000_001;
+
+    const result = apply.applyOps([
+      op(1, 'observation', '11', obsBody({ created_at_epoch: outOfRange })),
+      op(2, 'summary', '21', sumBody({ created_at_epoch: outOfRange })),
+      op(3, 'prompt', '31', promptBody({ created_at_epoch: outOfRange })),
+      op(4, 'observation', '12', obsBody({ memory_session_id: 'mem-remote-2', created_at_epoch: REMOTE_EPOCH })),
+    ]);
+
+    expect(result.quarantined).toBe(3);
+    expect(result.applied).toBe(1);
+    expect(apply.getCursor()).toBe('4');
+    expect(quarantined().map(row => row.seq)).toEqual(['1', '2', '3']);
+  });
 
   it('sets aside an op that can never apply and moves the cursor past it, keeping the rest of the batch', () => {
     const apply = makeApply();
