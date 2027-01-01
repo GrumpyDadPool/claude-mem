@@ -1,7 +1,7 @@
 import { existsSync } from 'fs';
 import { extractCodexFileActivity } from './codex-deliverables-transcript.js';
 import { readTranscriptTail } from './advisor-transcript.js';
-import { stripEditorContext, stripMemoryTags, stripSystemReminderBlocks } from '../utils/tag-stripping.js';
+import { stripEditorContext, stripPromptTags, stripSystemReminderBlocks } from '../utils/tag-stripping.js';
 import { WORK_STATE_WRITE_TOOL } from './work-state-tool.js';
 
 /**
@@ -74,15 +74,21 @@ export interface ExtractFileActivityOptions {
 
 const NO_ACTIVITY: TranscriptFileActivity = { writes: [], workStateWrites: [], promptSeen: false, privateTurn: false };
 
-/**
- * A prompt that is entirely <private> (or other memory tags) marks a private
- * turn: the same test the worker applies to the prompt it stores
- * (prompt-storage.ts), after which observations and summaries for the turn are
- * skipped (PrivacyCheckValidator). A prompt with a private section and other
- * text is not private as a whole.
- */
 export function isPrivatePrompt(text: string): boolean {
-  return text.trim() !== '' && stripMemoryTags(text).trim() === '';
+  return stripPromptTags(text).isPrivate;
+}
+
+/**
+ * isPrivatePrompt for a Claude Code transcript row; undefined when the row is
+ * not a prompt the user sent (a reply, a tool result, a notice, a subagent's).
+ */
+export function isPrivatePromptRow(row: any): boolean | undefined {
+  if (row.type !== 'user' || row.isSidechain || row.isMeta || row.isCompactSummary) return undefined;
+  if (row.origin && row.origin.kind !== 'human') return undefined;
+  const content = row.message?.content;
+  const prompt = stripSystemReminderBlocks(textFromContent(content)).trim();
+  const hasMedia = Array.isArray(content) && content.some(block => block?.type === 'image' || block?.type === 'document');
+  return prompt || hasMedia ? isPrivatePrompt(stripEditorContext(prompt)) : undefined;
 }
 
 function textFromContent(content: unknown): string {
